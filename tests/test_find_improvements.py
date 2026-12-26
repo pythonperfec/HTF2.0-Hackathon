@@ -32,16 +32,24 @@ class FakeResponse:
 
 
 class FakeDiscoveryClient:
-    def __init__(self, answer=''): self.answer = answer; self.wiki_queries = []; self.bodies = []
+    def __init__(self, answer=''): self.answer = answer; self.wiki_queries = []; self.wiki_headers = []; self.bodies = []
     async def post(self, url, json, timeout):
         self.bodies.append(json)
         return FakeResponse({'answer': self.answer if json.get('include_answer') else '',
                              'results': [{'url': 'https://ordinary.test/item', 'title': 'Ordinary', 'content': 'snippet'}]})
-    async def get(self, url, params, timeout):
+    async def get(self, url, params, timeout, headers=None):
+        self.wiki_headers.append(headers)
         query = params['srsearch']; self.wiki_queries.append(query)
         return FakeResponse({'query': {'search': [
             {'title': f'{query} Reference {i}', 'snippet': 'wiki'} for i in range(params['srlimit'])
         ]}})
+
+
+def test_wikipedia_search_sends_descriptive_contact_user_agent():
+    client=FakeDiscoveryClient()
+    asyncio.run(search.wikipedia_search('invented public topic',client))
+    header=client.wiki_headers[0]['User-Agent']
+    assert 'AltF4AgentSearch' in header and 'https://github.com/' in header
 
 
 def test_rfc_canonical_sources_are_first_and_ordered(monkeypatch):

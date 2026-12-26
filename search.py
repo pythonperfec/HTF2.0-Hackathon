@@ -25,6 +25,7 @@ VENDOR_DOMAINS = {
 }
 FACT_QUERY = re.compile(r'olympic|world cup|medal|tournament|census|landmark|biograph|\bpeople\b|\bperson\b|nobel|award|namesake|birth year|\bborn\b|founded|opened|bridge|tower|museum|telescope|observatory|river|pyramid|statue', re.I)
 INDIRECT_QUERY = re.compile(r'namesake|laureate|birth year|named after|\bwho (?:was|is|designed|founded|built)|architect who', re.I)
+WIKIPEDIA_USER_AGENT = 'AltF4AgentSearch/1.0 (https://github.com/pythonperfec/HTF2.0-Hackathon/issues)'
 JUNK_EXTENSIONS = {'.xlsx', '.xls', '.docx', '.pptx', '.odt', '.ods', '.odp', '.zip', '.7z', '.rar', '.tar', '.gz',
                    '.bin', '.exe', '.dll', '.dmg', '.iso', '.apk', '.png', '.jpg', '.jpeg', '.gif', '.webp',
                    '.tif', '.tiff', '.heic', '.mp4', '.mov', '.avi', '.mp3', '.wav', '.m4a'}
@@ -167,7 +168,7 @@ def select_candidates(items):
 
 
 async def wikipedia_search(query, client, limit=3):
-    response = await client.get('https://en.wikipedia.org/w/api.php', params={
+    response = await client.get('https://en.wikipedia.org/w/api.php', headers={'User-Agent': WIKIPEDIA_USER_AGENT}, params={
         'action': 'query', 'list': 'search', 'srsearch': query, 'format': 'json', 'srlimit': limit,
     }, timeout=4)
     response.raise_for_status()
