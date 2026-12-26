@@ -307,9 +307,9 @@ def parse_page(text):
         builder = Builder()
         builder.plain(strip_invisible(text))
         builder.flush()
-        return {'slices': builder.slices, 'warnings': [], 'date': None, 'login_required': False, 'text': strip_invisible(text)}
+        return {'slices': builder.slices, 'warnings': [], 'date': None, 'login_required': False, 'text': strip_invisible(text), 'title': ''}
     cleaned = clean_html(text)
-    result = {'slices': [], 'warnings': cleaned['warnings'], 'date': cleaned['date'], 'text': cleaned['text'],
+    result = {'slices': [], 'warnings': cleaned['warnings'], 'date': cleaned['date'], 'text': cleaned['text'], 'title': cleaned.get('title',''),
               'login_required': cleaned['login_required']}
     if cleaned['login_required']:
         return result

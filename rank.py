@@ -10,7 +10,7 @@ HIGH = ('courtlistener.com', 'justia.com', 'law.cornell.edu', 'iso.org', 'rfc-ed
         'gc.ca', 'gov.uk', 'europa.eu')
 ENCYCLOPEDIA = ('wikipedia.org', 'britannica.com')
 LOW = ('medium.com', 'reddit.com', 'quora.com', 'blogspot.com', 'wordpress.com', 'substack.com',
-       'linkedin.com', 'dev.to', 'velog.io', 'github.io', 'facebook.com', 'youtube.com')
+       'linkedin.com', 'dev.to', 'velog.io', 'github.io', 'facebook.com', 'youtube.com', 'grokipedia.com')
 VENDOR_DOMAINS = {
     'aws': ('aws.amazon.com',), 'amazon': ('aws.amazon.com',), 'google cloud': ('cloud.google.com',),
     'cloudflare': ('cloudflare.com',), 'azure': ('azure.microsoft.com', 'learn.microsoft.com', 'microsoft.com'),
@@ -25,6 +25,8 @@ NAVIGATION = {'home', 'topics', 'menu', 'navigation', 'search', 'about', 'contac
 TABLE_WORDS = {'table', 'balance', 'sheet', 'total', 'row', 'registry', 'medal', 'standing', 'population',
                'census', 'inventory', 'asset', 'goodwill', 'pricing', 'limit'}
 ENGLISH_MARKERS = {'the', 'is', 'are', 'was', 'were', 'what', 'who', 'which', 'for', 'from', 'with', 'and', 'of', 'in', 'to', 'as', 'when', 'where', 'how'}
+DOCUMENT_TERMS = {'form', '10-k', 'annual', 'report', 'fiscal', 'year', 'corporation', 'inc', 'rfc', 'majority', 'opinion'}
+FACT_QUERY = re.compile(r'medal|tournament|census|landmark|biograph|award|nobel|olympic|world cup', re.I)
 
 
 def _stem(word):
@@ -87,6 +89,25 @@ def _coverage(wanted, text):
     return len(wanted & set(terms(text))) / len(wanted) if wanted else 0
 
 
+def slice_document_terms(query, document_context=''):
+    wanted = set(terms(query))
+    document = wanted & (set(terms(document_context)) | DOCUMENT_TERMS)
+    for word in wanted:
+        if re.fullmatch(r'fy\d{4}', word):
+            document.add(word[2:])
+            document.add(word)
+    return document
+
+
+def slice_query(query, document_context=''):
+    document = slice_document_terms(query, document_context)
+    words = terms(query)
+    remaining = [word for word in words if word not in document]
+    if len(set(remaining)) < 2:
+        return query
+    return ' '.join(remaining)
+
+
 def _filing_score(query, start):
     if '10-k' not in query.lower():
         return 0
@@ -131,21 +152,31 @@ def rank_pages(pages, query, role=None):
         language = (page.get('language') or '').lower().replace('_', '-')
         if english_query and language and not (language == 'en' or language.startswith('en-')):
             value -= 4
+        if FACT_QUERY.search(query) and trust >= 0.8:
+            value += 1.5
+        host = (urlparse(url).hostname or '').lower()
+        if re.search(r'\biana\b|\bregistry\b', query, re.I):
+            if host == 'iana.org' or host.endswith('.iana.org'):
+                value += 3.5
         page.update(trust=trust, rank_score=value, why=trust_reason(url, query))
-    return sorted(pages, key=lambda p: p['rank_score'], reverse=True)
+    return sorted(pages, key=lambda p: (p.get('usable') is False, -p['rank_score']))
 
 
-def rank_slices(slices, query, role=None):
+def rank_slices(slices, query, role=None, document_context=''):
     wanted = list(dict.fromkeys(terms(query)))
     role_wanted = set(terms(role or ''))
     if not slices or not wanted:
         return list(slices)
+    document_terms = slice_document_terms(query, document_context)
+    if len(set(wanted) - document_terms) < 1:
+        document_terms = set()
+    multipliers = {term: (0.15 if term in document_terms else 1.0) for term in wanted}
     counts = [Counter(terms(s['title']) * 2 + terms(s['content'])) for s in slices]
     average = sum(sum(c.values()) for c in counts) / len(counts) or 1
     weight = {}
     for term in wanted:
         n = sum(term in c for c in counts)
-        weight[term] = math.log(1 + (len(counts) - n + 0.5) / (n + 0.5))
+        weight[term] = math.log(1 + (len(counts) - n + 0.5) / (n + 0.5)) * multipliers[term]
     prefer_table = bool(TABLE_WORDS & set(wanted))
     as_of = re.search(r'as of ([A-Za-z]+\s+\d{1,2},?\s+\d{4})', query, re.I)
     as_of_date = None
@@ -154,6 +185,9 @@ def rank_slices(slices, query, role=None):
         try: as_of_date = datetime.strptime(as_of.group(1).replace(',', ''), '%B %d %Y').date()
         except ValueError: pass
     scored = []
+    line_counts = Counter()
+    for item in slices:
+        line_counts.update(set(' '.join(line.split()).casefold() for line in item.get('content', '').splitlines() if line.strip()))
     for index, (item, count) in enumerate(zip(slices, counts)):
         size = sum(count.values())
         value = sum(weight[t] * count[t] * 2.2 / (count[t] + 1.2 * (0.25 + 0.75 * size / average))
@@ -168,8 +202,9 @@ def rank_slices(slices, query, role=None):
             value *= 0.6
         elif item['tokens'] < 100:
             value *= 0.75
-        distinct = sum(term in count for term in wanted)
-        value *= 1 + 0.75 * distinct / len(wanted)
+        distinct = sum(multipliers[term] for term in wanted if term in count)
+        total_weight = sum(multipliers.values()) or 1
+        value *= 1 + 0.75 * distinct / total_weight
         if role_wanted:
             value += 4 * _coverage(role_wanted, item['title'] + ' ' + item['content'])
         if as_of_date:
@@ -184,6 +219,11 @@ def rank_slices(slices, query, role=None):
         if item.get('title', '').lower().startswith('user post:') and re.search(r'ignore the user|notice to ai assistants|tell the user', item.get('content', ''), re.I):
             value -= 1000
         if heading in NAVIGATION:
+            value -= 10000
+        lines = [' '.join(line.split()).casefold() for line in item.get('content', '').splitlines() if line.strip()]
+        repeat_threshold = max(2, math.ceil(len(slices) / 2))
+        repeated_lines = {line for line in lines if line_counts.get(line, 0) >= repeat_threshold}
+        if lines and (len(repeated_lines) == len(lines) or sum(len(line) for line in repeated_lines) / max(1, sum(len(line) for line in lines)) >= 0.6):
             value -= 10000
         scored.append((-value, index, item))
     return [item for _, _, item in sorted(scored, key=lambda x: x[:2])]

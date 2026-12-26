@@ -10,7 +10,7 @@ from search import search
 from fetch import fetch, is_public_url
 from clean import clean_html
 from slice import parse_page
-from rank import rank_pages, rank_slices, trust_reason
+from rank import rank_pages, rank_slices, slice_query, trust_reason
 from search import ROLE_TOPICS
 import rerank as local_reranker
 from rerank import SerialReranker
@@ -93,6 +93,13 @@ def _dedupe_pages(pages):
         if body_key is not None: texts.add(body_key)
         kept.append(page)
     return kept
+
+def _main_heading(slices):
+    headings=[]
+    for item in slices:
+        first=(item.get('content') or '').splitlines()[0] if item.get('content') else ''
+        if ' > ' in first: headings.append(first.split(' > ',1)[0].strip())
+    return max(set(headings),key=headings.count) if headings else ''
 
 async def tavily_extract(url,client=None):
     key=os.getenv('TAVILY_API_KEY')
@@ -253,12 +260,14 @@ async def find(req:FindRequest):
             rerank_items=[]
             for page in ranked[:15]:
                 best=page.get('slices') or []
-                best_slice=rank_slices(best,req.query,role_topic)[0] if best else None
+                doc_context=' '.join((page.get('url',''),page.get('title',''),_main_heading(best)))
+                best_slice=rank_slices(best,req.query,role_topic,doc_context)[0] if best else None
                 best_text=best_slice.get('content','') if best_slice else page.get('snippet','')
                 rerank_items.append({'slice_id':page['url'],'kind':'section','title':page.get('title') or '',
                                      'content':((page.get('title') or '')+'\n'+best_text)[:2200], 'tokens':min(550,len(best_text)//4)})
             if len(rerank_items)>1 and remaining>0.05:
-                reranked=await rerank_cached([page['url'] for page in ranked[:15]],req.query+' '+(role_topic or ''),rerank_items,min(6,remaining))
+                rerank_query=' '.join(x for x in (slice_query(req.query),role_topic or '') if x)
+                reranked=await rerank_cached([page['url'] for page in ranked[:15]],rerank_query,rerank_items,min(6,remaining))
                 order={item['slice_id']:index for index,item in enumerate(reranked)}
                 ranked=sorted(ranked,key=lambda page:order.get(page['url'],len(order)))
             elif len(rerank_items)>1:
@@ -297,8 +306,10 @@ async def inspect(req:InspectRequest):
     role_entry=ROLE_MEMORY.get(req.url)
     role_topic=role_entry[0] if role_entry and role_entry[1]>time.monotonic() else ''
     if role_entry and role_entry[1]<=time.monotonic(): ROLE_MEMORY.pop(req.url,None)
-    ranking_query=' '.join(x for x in (req.query,role_topic) if x)
-    keyword_order=rank_slices(page['slices'],req.query,role_topic)
+    document_context=' '.join((req.url,page.get('title',''),_main_heading(page['slices'])))
+    keyword_query=slice_query(req.query,document_context)
+    ranking_query=' '.join(x for x in (keyword_query,role_topic) if x)
+    keyword_order=rank_slices(page['slices'],req.query,role_topic,document_context)
     try:
         slices=await rerank_cached(req.url,ranking_query,keyword_order,6)
     except Exception:

@@ -59,6 +59,8 @@ def clean_html(html):
     without_tags = strip_invisible(html)
     smuggled = len(html) - len(without_tags) > 5 and re.search('[\U000E0020-\U000E007E]{4}', html)
     tree = LexborHTMLParser(re.sub(r'<br\s*/?>', '\n<br>', without_tags, flags=re.I))
+    title_node = tree.css_first('title')
+    title = title_node.text(strip=True) if title_node else ''
     date = _date(tree)
     for node in list(tree.css('script,style,noscript,template,svg,iframe,nav,head')):
         node.decompose()
@@ -81,4 +83,4 @@ def clean_html(html):
     if login:
         warnings.append({'code': 'login_required', 'detail': 'Page requires sign in.'})
     return {'html': tree.html, 'text': text, 'warnings': warnings,
-            'login_required': bool(login), 'date': date}
+            'login_required': bool(login), 'date': date, 'title': title}
