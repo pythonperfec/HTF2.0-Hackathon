@@ -36,3 +36,15 @@ Status: probe-driven improvements implemented; full pytest suite passes
 - Fixed hidden-style detection so inherited colors and unrelated transparent backgrounds do not hide visible text. Color and off-screen rules cannot remove structural table or main containers. Cleaning logs removed-element details if a style cleanup would remove over 20% of visible words.
 - Preserved table header cells, rowspans, linked/footnoted labels, and complete rows across table slices.
 - Full suite: `.\.venv\Scripts\python.exe -m pytest -q --tb=short` ? `96 passed, 2 warnings in 24.18s`.
+
+## Latest latency, canonical, and open fixes
+- `/find` moves candidate parsing/selection, page identity parsing, and page deduplication off the event loop; it stops after enough usable pages and cancels remaining fetches. The bounded work budget returns loaded pages plus candidate fallbacks on timeout.
+- Canonical aliases are rejected across version/language differences and for repeated path segments. `/inspect` snapshots emitted slices so `/open` can honor an ID after page-cache refresh.
+- Wikipedia API requests send a descriptive User-Agent with the project issues contact. Inspection extraction connection failures now return warnings instead of HTTP 500.
+- Added `replay.py` to replay logged non-test-site queries in groups of three, inspect each top-three result, open its first slice, and compare replay outputs. Replay artifacts remain under ignored `recon/`.
+- Live replay of `recon/run5.txt`: 78 query/role pairs; `/find` max 7.77s, median 4.08s; 0 empty results; 0 `/open` 404s. 234 inspections returned 200 and 233 first-slice opens returned 200.
+- Wikimedia live check returned HTTP 200. Phase 2 check mode printed `Engine smoke check passed.`
+- Full suite: `.\.venv\Scripts\python.exe -m pytest -q` - `106 passed, 2 warnings in 21.38s`.
+
+## Phase 2 gate
+- Real-query smoke check passes. Stop here; do not run practice or final mode.

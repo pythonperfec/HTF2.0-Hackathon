@@ -309,10 +309,9 @@ async def search(query, role=None, source=None, client=None):
             {'url': f'https://supreme.justia.com/cases/federal/us/{volume}/{page}/', 'title': f'{volume} U.S. {page}', 'snippet': '', 'targeted': True, 'canonical_priority': 0},
             {'url': f'https://www.law.cornell.edu/supremecourt/text/{volume}/{page}', 'title': f'{volume} U.S. {page}', 'snippet': '', 'targeted': True, 'canonical_priority': 1},
         ]
-    groups.insert(0, canonical)
     merged = {}
-    # Interleave so targeted results are never cut off behind the first ten.
-    for row in zip_longest(*groups):
+    # Keep canonical sources first; interleave the rest so targeted results are never cut off behind the first ten.
+    for row in (canonical, *zip_longest(*groups)):
         for item in row:
             if item and item.get('url') and not item.get('_meta'):
                 url = clean_candidate_url(item['url'])

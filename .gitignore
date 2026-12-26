@@ -12,3 +12,5 @@ recon/
 .env.*
 
 models_cache/
+eval.py
+docs/HANDOFF.md

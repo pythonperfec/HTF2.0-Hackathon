@@ -333,7 +333,7 @@ async def find(req:FindRequest):
                         fallback,reason=await extract_candidate(item,failure)
                         if fallback: return fallback,None
                         return {**item,'source_url':item['url'],'slices':[],'text':item.get('snippet',''),'usable':False,'date':item.get('date')},reason
-            deadline=started+9
+            deadline=started+7
             tasks={asyncio.create_task(one(item)):item for item in candidates}
             pending=set(tasks)
             while pending and successful_pages<3 and time.monotonic()<deadline:
@@ -386,7 +386,7 @@ async def find(req:FindRequest):
             times['rank']=time.monotonic()-t
             return ranked
     try:
-        ranked=await asyncio.wait_for(work(),timeout=12)
+        ranked=await asyncio.wait_for(work(),timeout=7.5)
     except asyncio.TimeoutError:
         role_topic=ROLE_TOPICS.get((req.role or '').lower(),req.role)
         loaded_urls={page.get('source_url') or page.get('url') for page in loaded}

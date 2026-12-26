@@ -290,6 +290,54 @@ def test_find_keeps_canonical_rfc_order_after_reranking(monkeypatch):
     assert [item.url for item in result['results'][:2]] == [urls[0]['url'],urls[1]['url']]
 
 
+def test_find_fetches_and_keeps_both_canonical_sources_in_top_three_on_timeout(monkeypatch):
+    monkeypatch.setattr(server, 'FIXTURE_MODE', False)
+    monkeypatch.delenv('TAVILY_API_KEY', raising=False)
+    first = 'https://primary-case.test/cases/412/123/'
+    second = 'https://backup-case.test/supremecourt/text/412/123'
+    candidates = [
+        {'url': first, 'title': '412 U.S. 123', 'snippet': '', 'canonical_priority': 0},
+        {'url': second, 'title': '412 U.S. 123', 'snippet': '', 'canonical_priority': 1},
+        {'url': 'https://ordinary-a.test/note', 'title': 'Ordinary A', 'snippet': 'case summary'},
+        {'url': 'https://ordinary-b.test/note', 'title': 'Ordinary B', 'snippet': 'case summary'},
+    ]
+    fetched = []
+    started_event = asyncio.Event()
+    async def fake_search(*args): return candidates
+    async def fake_fetch(url, *args, **kwargs):
+        fetched.append(url)
+        if len(fetched) == len(candidates):
+            started_event.set()
+        if url == first:
+            return {'status': 403, 'url': url, 'text': 'Forbidden', 'content': b'Forbidden', 'content_type': 'text/html', 'warnings': []}
+        if url == second:
+            await asyncio.sleep(30)
+        text = f'<h2>Summary</h2><p>412 U.S. 123 ordinary commentary from {url}</p>'
+        return {'status': 200, 'url': url, 'text': text, 'content': text.encode(), 'content_type': 'text/html', 'warnings': []}
+    real_wait_for = asyncio.wait_for
+    async def short_wait_for(coro, timeout):
+        if timeout != 7.5:
+            return await real_wait_for(coro, timeout=timeout)
+        task = asyncio.create_task(coro)
+        wait_started = asyncio.create_task(started_event.wait())
+        await asyncio.wait({task, wait_started}, return_when=asyncio.FIRST_COMPLETED)
+        wait_started.cancel()
+        await asyncio.gather(wait_started, return_exceptions=True)
+        if not task.done():
+            await asyncio.sleep(0.05)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise asyncio.TimeoutError
+        return task.result()
+    monkeypatch.setattr(server, 'search', fake_search)
+    monkeypatch.setattr(server, 'fetch', fake_fetch)
+    monkeypatch.setattr(server.asyncio, 'wait_for', short_wait_for)
+    request = server.FindRequest(contract='agent-search/1', query='Example v State 412 U.S. 123', role=None, freshness=None)
+    result = asyncio.run(server.find(request))
+    assert first in fetched and second in fetched
+    assert [item.url for item in result['results'][:3]][:2] == [first, second]
+
+
 def test_inspect_reranker_receives_section_terms_without_document_terms(monkeypatch):
     from fastapi.testclient import TestClient
     server.cache.clear()
