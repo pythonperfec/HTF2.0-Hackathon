@@ -2,6 +2,7 @@ import math
 import re
 from collections import Counter
 from urllib.parse import urlparse
+from datetime import datetime
 
 STOP = set('a an and are as at be by for from how in is it of on or that the this to was what which who with'.split())
 HIGH = ('courtlistener.com', 'justia.com', 'law.cornell.edu', 'iso.org', 'rfc-editor.org', 'ietf.org',
@@ -302,3 +303,46 @@ def rank_slices(slices, query, role=None, document_context=''):
             value -= 10000
         scored.append((-value, index, item))
     return [item for _, _, item in sorted(scored, key=lambda x: x[:2])]
+
+INITIAL_VERSION = re.compile(r'(?<![\d.])(\d+)\.(\d+)(?:\.0)?(?![\w.\-])')
+ANY_DATE = re.compile(r'\d{4}-\d{2}-\d{2}|\d{1,2} [A-Z][a-z]+ \d{4}|[A-Z][a-z]+ \d{1,2},? \d{4}')
+
+
+def _parse_date(text):
+    text = text.replace(',', '')
+    for pattern in ('%Y-%m-%d', '%d %B %Y', '%d %b %Y', '%B %d %Y', '%b %d %Y'):
+        try:
+            return datetime.strptime(text, pattern).date()
+        except ValueError:
+            pass
+    return None
+
+
+def release_slice(slices, query):
+    """Slice holding the newest (or previous) series release on the as-of date."""
+    as_of = re.search(r'as of ([A-Za-z]+ \d{1,2},? \d{4})', query, re.I)
+    limit = _parse_date(as_of.group(1)) if as_of else None
+    if (not limit or re.search(r'\blts\b', query, re.I)
+            or not re.search(r'\breleases?\b', query, re.I)
+            or not re.search(r'\b(?:newest|latest|previous)\b', query, re.I)):
+        return None
+    major = re.search(r'\b(\d+)\.x\b', query)
+    found = {}
+    for item in sorted(slices, key=lambda s: int(s['slice_id'].split('-')[0])):
+        for line in item['content'].splitlines():
+            if ' | ' not in line and 'releas' not in line.lower():
+                continue
+            dates = [(m.start(), _parse_date(m.group())) for m in ANY_DATE.finditer(line)]
+            dates = [(position, day) for position, day in dates if day]
+            if not dates:
+                continue
+            for version in INITIAL_VERSION.finditer(line):
+                series = (int(version.group(1)), int(version.group(2)))
+                if major and series[0] != int(major.group(1)):
+                    continue
+                day = min(dates, key=lambda d: abs(d[0] - version.start()))[1]
+                if day <= limit and (series not in found or day < found[series][0]):
+                    found[series] = (day, item)
+    ordered = sorted(found.items(), key=lambda pair: (pair[1][0], pair[0]), reverse=True)
+    index = 1 if re.search(r'\bprevious\b', query, re.I) else 0
+    return ordered[index][1][1] if len(ordered) > index else None

@@ -10,7 +10,7 @@ from search import search
 from fetch import fetch, is_public_url
 from clean import clean_html
 from slice import parse_page
-from rank import rank_pages, rank_slices, slice_query, trust_reason
+from rank import rank_pages, rank_slices, release_slice, slice_query, trust_reason
 from search import ROLE_TOPICS
 import rerank as local_reranker
 from rerank import SerialReranker
@@ -383,6 +383,9 @@ async def inspect(req:InspectRequest):
     boilerplate={'explore prizes and laureates','share this','related','related articles','you might also like','bibliography','references','citations','further reading','external links'}
     slices=sorted(slices,key=lambda s:(re.split(r'\s+[\u00b7\ufffd]+\s+',s.get('title',''),maxsplit=1)[0].replace('User post: ','').strip().lower() in boilerplate,
                                        bool(s.get('title','').startswith('User post:') and INJECTION.search(s.get('content','')))))[:200]
+    pinned=release_slice(safe_slices,req.query)
+    if pinned:
+        slices=[pinned]+[s for s in slices if s['slice_id']!=pinned['slice_id']]
     if not slices:
         if safe_slices:
             warnings.append({'code':'partial','detail':'Page yielded no usable slices; extraction fallback unavailable.'})

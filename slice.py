@@ -13,6 +13,7 @@ HTML_HINT = re.compile(r'<(?:!doctype|html|body|p|div|table|h[1-6]|pre|article|m
 USER_TOKEN = re.compile(r'(?:review|reply|comment)(?:[-_](?:item|body|card|content|text))?', re.I)
 USER_CONTEXT = re.compile(r'forum|thread|repl(?:y|ies)|review|comment|discussion', re.I)
 VALUE = re.compile(r'[\s$€£(+\-–—]*\d[\d,.\s]*[)%]*')
+DATA_CELL = re.compile(r'\d{4}-\d{2}-\d{2}|(?:[A-Za-z]+\s+)?v?\d+\.\d+\.\d+')
 YEAR = re.compile(r'(?:19|20)\d{2}')
 SECTION = re.compile(r'\d+(?:\.\d+)*\.?\s{1,3}[A-Z][^.]{2,80}')
 KEEP_LINES = re.compile(r'\S\s{3,}\S|\d[\d,.]*\s+[($]*\d')
@@ -142,7 +143,7 @@ class Builder:
             rows = [_merge_cells(r) for r in rows]
         header = 0
         for row in rows[:4]:
-            if any(VALUE.fullmatch(c) and not YEAR.fullmatch(c) for c in row if c):
+            if any(DATA_CELL.fullmatch(c) or (VALUE.fullmatch(c) and not YEAR.fullmatch(c)) for c in row if c):
                 break
             header += 1
         header = min(max(1, header), len(rows) - 1)
