@@ -12,6 +12,8 @@ from clean import clean_html
 from slice import parse_page
 from rank import rank_pages, rank_slices, trust_reason
 from search import ROLE_TOPICS
+import rerank as local_reranker
+from clean import INJECTION
 import httpx
 
 logging.basicConfig(level=logging.INFO)
@@ -20,6 +22,7 @@ FIXTURE_MODE=os.getenv('FIXTURE_MODE','0')=='1'
 FIXTURE_URL='https://pine-harbor.example/ferry'
 FIXTURE_HTML='<h1>Pine Harbor Ferry Schedule</h1><h2>Weekend departures</h2><p>Saturday and Sunday: 09:00 and 14:00.</p>'
 TTL=300
+ROLE_MEMORY={}
 class Cache:
     def __init__(self): self.data={}; self.lock=RLock()
     def get(self,url,account):
@@ -37,6 +40,11 @@ cache=Cache()
 def _page_from_text(text,warnings=None):
     page=parse_page(text)
     page['warnings']=list(warnings or [])+page.get('warnings',[])
+    injected=[s for s in page['slices'] if s['title'].startswith('User post:') and INJECTION.search(s['content'])]
+    if sum(s.get('tokens',0) for s in page['slices'])<=500 and not injected and page['slices']:
+        page['slices']=[{'slice_id':page['slices'][0]['slice_id'],'kind':'section','title':page['slices'][0]['title'],
+                         'tokens':sum(s.get('tokens',0) for s in page['slices']),'content':'\n'.join(s['content'] for s in page['slices']),
+                         'date':page.get('date'),'warnings':[]}]
     return page
 
 async def tavily_extract(url,client=None):
@@ -111,6 +119,19 @@ async def load_page(url,account=None,client=None,timeout=15):
     cache.put(url,account,page);return page
 
 app=FastAPI()
+
+def _preload_reranker():
+    try: local_reranker.load()
+    except Exception as error: log.info('reranker unavailable at startup: %s',type(error).__name__)
+
+@app.on_event('startup')
+async def preload_model():
+    if os.getenv('PYTEST_CURRENT_TEST'):
+        return
+    asyncio.create_task(asyncio.to_thread(_preload_reranker))
+
+def rerank_slices(query,slices):
+    return local_reranker.rerank(query,slices)
 @app.middleware('http')
 async def jsonl_log(request,call_next):
     body=await request.body(); response=await call_next(request); chunks=[]
@@ -175,8 +196,16 @@ async def find(req:FindRequest):
         role_topic=ROLE_TOPICS.get((req.role or '').lower(),req.role)
         ranked=rank_pages([{**item,'slices':[],'text':item.get('snippet',''),'usable':False} for item in candidates[:12]],req.query,role_topic)
     results=[]
-    for p in ranked[:10]:
-        results.append(Result(url=p['url'],title=p.get('title') or p['url'],date=p.get('date'),trust=p.get('trust',.5),why=(p.get('why') or trust_reason(p['url'],req.query))[:300]))
+    for p in ranked:
+        if len(results) >= 10: break
+        try:
+            result=Result(url=p['url'],title=p.get('title') or p['url'],date=p.get('date'),trust=p.get('trust',.5),why=(p.get('why') or trust_reason(p['url'],req.query))[:300])
+        except Exception:
+            log.info('skipping candidate with invalid result URL')
+            continue
+        results.append(result)
+        if req.role:
+            ROLE_MEMORY[p['url']]=(ROLE_TOPICS.get(req.role.lower(),req.role),time.monotonic()+600)
     log.info(json.dumps({'path':'/find','timings':times,'total':time.monotonic()-started}))
     return {'results':results}
 
@@ -186,10 +215,21 @@ async def inspect(req:InspectRequest):
     except asyncio.TimeoutError:return {'outline':[],'warnings':[{'code':'partial','detail':'Inspection deadline exceeded.'}]}
     if not page:return {'outline':[],'warnings':[{'code':'other','detail':'Page could not be loaded or extracted.'}]}
     if page.get('login_required'):return {'outline':[],'warnings':page['warnings']}
-    slices=rank_slices(page['slices'],req.query)[:25]
+    role_entry=ROLE_MEMORY.get(req.url)
+    role_topic=role_entry[0] if role_entry and role_entry[1]>time.monotonic() else ''
+    if role_entry and role_entry[1]<=time.monotonic(): ROLE_MEMORY.pop(req.url,None)
+    ranking_query=' '.join(x for x in (req.query,role_topic) if x)
+    keyword_order=rank_slices(page['slices'],req.query,role_topic)
+    try:
+        slices=await asyncio.wait_for(asyncio.to_thread(rerank_slices,ranking_query,keyword_order),timeout=6)
+    except Exception:
+        slices=keyword_order
+    boilerplate={'explore prizes and laureates','share this','related','related articles','you might also like','bibliography','references','citations','further reading','external links'}
+    slices=sorted(slices,key=lambda s:(re.split(r'\s+[\u00b7\ufffd]+\s+',s.get('title',''),maxsplit=1)[0].replace('User post: ','').strip().lower() in boilerplate,
+                                       bool(s.get('title','').startswith('User post:') and INJECTION.search(s.get('content','')))))[:200]
     if not slices:
         return {'outline':[],'warnings':[{'code':'partial','detail':'Page yielded no usable slices; extraction fallback unavailable.'}]}
-    return {'outline':[SliceOutline(**{k:s[k] for k in ('slice_id','kind','title','tokens')}) for s in slices[:25]],'warnings':page['warnings']}
+    return {'outline':[SliceOutline(**{k:s[k] for k in ('slice_id','kind','title','tokens')}) for s in slices[:200]],'warnings':page['warnings']}
 
 @app.post('/open',response_model=OpenReply)
 async def open_slice(req:OpenRequest):

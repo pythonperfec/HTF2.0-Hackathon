@@ -8,7 +8,7 @@ Condensed from the official page. If the two differ, the official page wins.
 - Every request includes `contract: "agent-search/1"`.
 - Time limit: 20s per call, 60s for designated large sources.
 - Reply limit: 65536 bytes for /find and /inspect, 262144 bytes for /open.
-- Any request may include `account`. Its format is not documented here.
+- Any request may include `account`; see Auth, warnings and errors.
 
 ## POST /find
 Request fields:
@@ -16,6 +16,7 @@ Request fields:
 - `role`: string or null, required
 - `freshness`: null or `{"max_age_days": positive integer}`, required
 - `source`: optional `{"search_url": string}`, for benchmark test-site search
+- `account`: optional object with string `username`, `password`, `login_url`, and `cookie` fields.
 
 Reply: `{"results": [...]}`, up to 10, best first. Empty is valid.
 
@@ -25,20 +26,24 @@ Each result:
 - `date`: YYYY-MM-DD or null
 - `trust`: number from 0 to 1
 - `why`: string, max 300 characters
+- `url`: HTTP(S) URL
 
 ## POST /inspect
-Request: `contract`, `url`, `query`
+Request: `contract`, `url`, and `query`; all strings.
 
 ```json
 {"outline":[{"slice_id":"weekends","kind":"table","title":"Weekend departures","tokens":12}],"warnings":[]}
 ```
+- `outline`: up to 200 slices. `slice_id` is a 1–200 character string; `kind` is `section`, `table`, or `chart`; `title` is a string; `tokens` is a nonnegative integer.
+- `warnings`: array, including when empty.
 
 ## POST /open
-Request: `contract`, `url`, `slice_id`
+Request: `contract`, `url`, and `slice_id`; both fields are strings.
 
 ```json
 {"slice_id":"weekends","kind":"table","content":"Sat/Sun: 09:00, 14:00.","date":null,"warnings":[]}
 ```
+- `slice_id` echoes the request; `kind` is `section`, `table`, or `chart`; `content` is a string; `date` is `YYYY-MM-DD` or null; `warnings` is an array.
 
 ## Error example
 ```json

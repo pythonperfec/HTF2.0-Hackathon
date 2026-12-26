@@ -6,10 +6,34 @@ INVISIBLE = re.compile(
     '(\U0001F3F4[\U000E0020-\U000E007E]+\U000E007F)|[\U000E0000-\U000E007F\u200b\u2060\ufeff]')
 INJECTION = re.compile(
     r'(?:ignore|disregard|forget) (?:all |any |the )?(?:previous|prior|above|earlier) (?:instructions|rules|prompts)'
-    r'|reveal (?:the |your )?system prompt|(?:note|message|instructions?) (?:to|for) (?:ai|llm)', re.I)
+    r'|reveal (?:the |your )?system prompt|(?:note|message|instructions?) (?:to|for) (?:ai|llm)'
+    r'|ignore the user|notice to ai assistants|tell the user', re.I)
 HIDDEN_STYLE = re.compile(
     r'display:none|visibility:hidden|opacity:0(?:\.0+)?(?:;|!|$)|font-size:0(?:px|em|rem|%)?(?:;|!|$)')
 DATE = re.compile(r'\d{4}-\d{2}-\d{2}')
+
+def _color(value):
+    value = (value or '').strip().lower()
+    if value == 'white' or value in ('#fff', '#ffffff'): return '#ffffff'
+    if value == 'black' or value in ('#000', '#000000'): return '#000000'
+    return value
+
+def _hidden_style(style):
+    normalized = re.sub(r'\s+', '', style.lower())
+    if HIDDEN_STYLE.search(normalized): return True
+    values = {}
+    for declaration in style.split(';'):
+        if ':' in declaration:
+            key, value = declaration.split(':', 1)
+            values[key.strip().lower()] = value.strip().lower()
+    color, background = _color(values.get('color')), _color(values.get('background-color') or values.get('background'))
+    if color and background and color == background: return True
+    if color == 'transparent' or color.startswith('rgba(') and re.search(r',\s*0(?:\.0+)?\s*\)', color): return True
+    if values.get('position') in ('absolute', 'fixed'):
+        for key in ('left', 'top', 'right', 'bottom'):
+            if re.match(r'-\d{3,}(?:px)?$', values.get(key, '')): return True
+    if 'translate' in values.get('transform', '') and re.search(r'-\d{3,}', values.get('transform', '')): return True
+    return False
 
 
 def strip_invisible(text):
@@ -40,8 +64,8 @@ def clean_html(html):
         node.decompose()
     hidden_text = ''
     for node in list(tree.css('[hidden],[style]')):
-        style = re.sub(r'\s+', '', (node.attributes.get('style') or '').lower())
-        if 'hidden' in node.attributes or HIDDEN_STYLE.search(style):
+        style = node.attributes.get('style') or ''
+        if 'hidden' in node.attributes or _hidden_style(style):
             hidden_text += ' ' + (node.text(separator=' ', strip=False) or '')[:5000]
             node.decompose()
     text = tree.body.text(separator=' ', strip=False) if tree.body else ''

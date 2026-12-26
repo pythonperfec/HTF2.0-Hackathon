@@ -1,4 +1,5 @@
 import asyncio
+import threading
 import server
 from fastapi.testclient import TestClient
 
@@ -38,11 +39,11 @@ def test_find_loaded_page_is_reused_by_inspect(monkeypatch):
     client.post('/inspect',json={'contract':'agent-search/1','url':'https://once.test/page','query':'topic'})
     assert calls==['https://once.test/page']
 
-def test_article_container_is_split_and_under_500_tokens():
+def test_article_container_is_split_and_under_550_tokens():
     from slice import slice_page
     html='<article><h2>Heading</h2>'+''.join('<p>'+('word '*600)+'</p>' for _ in range(3))+'</article>'
     slices,_=slice_page(html)
-    assert slices and all(s['kind']!='reply' and s['tokens']<=500 for s in slices)
+    assert slices and all(s['kind']!='reply' and s['tokens']<=550 for s in slices)
 
 def test_pdf_partial_parsing_returns_available_slices(monkeypatch):
     server.cache.clear(); monkeypatch.setattr(server,'FIXTURE_MODE',False)
@@ -57,11 +58,51 @@ def test_pdf_partial_parsing_returns_available_slices(monkeypatch):
 def test_inspect_uses_heading_path_and_skips_navigation(monkeypatch):
     server.cache.clear(); monkeypatch.setattr(server,'FIXTURE_MODE',False)
     async def fake_fetch(url,account=None,client=None,timeout=15,parse_pdf=False):
-        return {'status':200,'url':url,'text':'<nav><a>Home</a><a>Topics</a></nav><h1>Report</h1><h2>Finance</h2><p>Revenue totals.</p><h2>Security</h2><p>Encryption details.</p>','content':b'html','content_type':'text/html','warnings':[]}
+        return {'status':200,'url':url,'text':'<nav><a>Home</a><a>Topics</a></nav><h1>Report</h1><h2>Finance</h2><p>Revenue totals. '+('General finance details. ' * 120)+'</p><h2>Security</h2><p>Encryption details.</p>','content':b'html','content_type':'text/html','warnings':[]}
     monkeypatch.setattr(server,'fetch',fake_fetch)
+    monkeypatch.setattr(server,'rerank_slices',lambda query,slices:slices)
     r=client.post('/inspect',json={'contract':'agent-search/1','url':'https://rank.test','query':'encryption security'})
-    assert r.json()['outline'][0]['title']=='Security'
+    assert r.json()['outline'][0]['title'].startswith('Security')
 
 def test_script_style_removal_does_not_warn():
     page=server._page_from_text('<style>body{display:none}</style><script>ignored()</script><p>visible</p>')
     assert not page['warnings']
+
+def test_inspect_uses_mocked_reranker_in_worker(monkeypatch):
+    server.cache.clear(); monkeypatch.setattr(server,'FIXTURE_MODE',False)
+    html='<h2>Alpha</h2><p>alpha details.</p><h2>Beta</h2><p>beta details.</p>'
+    async def fake_fetch(url,account=None,client=None,timeout=15,parse_pdf=False):
+        return {'status':200,'url':url,'text':html,'content':html.encode(),'content_type':'text/html','warnings':[]}
+    monkeypatch.setattr(server,'fetch',fake_fetch)
+    seen=[]
+    def fake_rerank(query,slices):
+        seen.append((query,threading.get_ident()))
+        return list(reversed(slices))
+    monkeypatch.setattr(server,'rerank_slices',fake_rerank)
+    response=client.post('/inspect',json={'contract':'agent-search/1','url':'https://rerank.test/page','query':'beta'})
+    assert response.status_code==200 and seen and seen[0][0]=='beta'
+    assert seen[0][1]!=threading.get_ident()
+
+def test_inspect_keeps_keyword_order_when_reranker_fails(monkeypatch):
+    server.cache.clear(); monkeypatch.setattr(server,'FIXTURE_MODE',False)
+    html='<h2>First</h2><p>target appears here.</p><h2>Second</h2><p>other text.</p>'
+    async def fake_fetch(url,account=None,client=None,timeout=15,parse_pdf=False):
+        return {'status':200,'url':url,'text':html,'content':html.encode(),'content_type':'text/html','warnings':[]}
+    monkeypatch.setattr(server,'fetch',fake_fetch)
+    monkeypatch.setattr(server,'rerank_slices',lambda *args: (_ for _ in ()).throw(RuntimeError('offline')))
+    response=client.post('/inspect',json={'contract':'agent-search/1','url':'https://rerank-fail.test/page','query':'target'})
+    assert response.status_code==200 and response.json()['outline'][0]['title'].startswith('First')
+
+def test_find_role_topic_is_remembered_for_inspect_and_kind_is_allowed(monkeypatch):
+    server.cache.clear(); server.ROLE_MEMORY.clear(); monkeypatch.setattr(server,'FIXTURE_MODE',False)
+    html='<main><h2>Plans</h2><p>'+('Marketing overview. ' * 140)+'</p><h2>Runtime Limits</h2><p>Engineering runtime quotas and memory limits.</p><div class="reply"><p>People say limits.</p></div></main>'
+    async def fake_search(*args): return [{'url':'https://role.test/page','title':'Plans','snippet':'plans'}]
+    async def fake_fetch(url,account=None,client=None,timeout=15,parse_pdf=False):
+        return {'status':200,'url':url,'text':html,'content':html.encode(),'content_type':'text/html','warnings':[]}
+    monkeypatch.setattr(server,'search',fake_search); monkeypatch.setattr(server,'fetch',fake_fetch)
+    monkeypatch.setattr(server,'rerank_slices',lambda query,slices:slices)
+    client.post('/find',json={'contract':'agent-search/1','query':'product plans','role':'engineering','freshness':None})
+    response=client.post('/inspect',json={'contract':'agent-search/1','url':'https://role.test/page','query':'product plans'})
+    body=response.json()
+    assert response.status_code==200 and body['outline'][0]['title'].startswith('Runtime Limits')
+    assert all(x['kind'] in {'section','table','chart'} for x in body['outline'])

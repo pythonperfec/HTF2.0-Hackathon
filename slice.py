@@ -1,10 +1,10 @@
 import hashlib
 import re
 from selectolax.lexbor import LexborHTMLParser
-from clean import clean_html, strip_invisible
+from clean import clean_html, strip_invisible, INJECTION
 
-MAX_CHARS = 1700
-TARGET = 1300
+MAX_CHARS = 2200
+TARGET = 1800
 HEADINGS = {'h1': 1, 'h2': 2, 'h3': 3, 'h4': 4, 'h5': 5, 'h6': 6}
 BLOCK = {'p', 'div', 'ul', 'ol', 'li', 'table', 'pre', 'blockquote', 'article', 'section', 'dl', 'dt',
          'dd', 'form', 'figure', 'figcaption', 'header', 'footer', 'main', 'aside', 'details',
@@ -40,18 +40,18 @@ def _text(node):
     return _squash(node.text(separator=' ' if _has(node, BLOCK) else '', strip=False))
 
 
-def _split(text):
-    if len(text) <= MAX_CHARS:
+def _split(text, max_chars=MAX_CHARS, target=TARGET):
+    if len(text) <= max_chars:
         return [text]
     parts, current = [], ''
     for sentence in re.split(r'(?<=[.!?;])\s+', text):
-        while len(sentence) > MAX_CHARS:
+        while len(sentence) > max_chars:
             if current:
                 parts.append(current)
                 current = ''
-            parts.append(sentence[:MAX_CHARS])
-            sentence = sentence[MAX_CHARS:]
-        if current and len(current) + len(sentence) > TARGET:
+            parts.append(sentence[:max_chars])
+            sentence = sentence[max_chars:]
+        if current and len(current) + len(sentence) > target:
             parts.append(current)
             current = sentence
         else:
@@ -61,15 +61,25 @@ def _split(text):
 
 def _merge_cells(cells):
     merged = []
-    for cell in cells:
-        if not cell:
-            continue
+    index = 0
+    currency = {'$', '€', '£', '¥', 'â‚¬', 'Â£'}
+    while index < len(cells):
+        cell = cells[index]
+        if cell in currency:
+            next_index = index + 1
+            while next_index < len(cells) and not cells[next_index]:
+                next_index += 1
+            if next_index < len(cells):
+                merged.append(cell + cells[next_index])
+                index = next_index + 1
+                continue
         if merged and cell in (')', '%', ')%'):
             merged[-1] += cell
         elif merged and merged[-1] in ('$', '€', '£', '(', '$('):
             merged[-1] += cell
         else:
             merged.append(cell)
+        index += 1
     return merged
 
 
@@ -88,9 +98,17 @@ class Builder:
         where = self.where()
         full = f'{where}\n{content}' if where else content
         digest = hashlib.sha256(full.encode('utf-8', 'replace')).hexdigest()[:12]
+        base_title = title or (self.path[-1][1] if self.path else content.split('\n')[0])
+        if kind == 'table':
+            rows = [line for line in content.splitlines() if '|' in line]
+            labels = [line.split('|', 1)[0].strip() for line in rows[1:] if line.split('|', 1)[0].strip()]
+            distinct = labels[0] if labels else ' '.join(content.split()[:8])
+            if len(labels) > 1 and labels[-1] != labels[0]: distinct += '–' + labels[-1]
+        else:
+            distinct = ' '.join(content.split()[:8])
         self.slices.append({
             'slice_id': f'{len(self.slices) + 1}-{digest}', 'kind': kind,
-            'title': (title or (self.path[-1][1] if self.path else content.split('\n')[0]))[:120],
+            'title': f'{base_title} · {distinct}'[:159],
             'tokens': max(1, len(full) // 4), 'content': full, 'date': self.date, 'warnings': []})
 
     def flush(self):
@@ -108,7 +126,7 @@ class Builder:
         text = text if keep else _squash(text)
         if not text.strip():
             return
-        for part in _split(text):
+        for part in _split(text, max(1, MAX_CHARS - len(self.where()) - 1), TARGET):
             if self.buffer and self.size + len(part) > TARGET:
                 self.flush()
             self.buffer.append(part)
@@ -120,7 +138,7 @@ class Builder:
         if not rows:
             return
         cells = [c for r in rows for c in r]
-        if sum(not c for c in cells) * 2 > len(cells):
+        if any(c.strip() in {'$', '€', '£', '¥', 'â‚¬', 'Â£'} for c in cells):
             rows = [_merge_cells(r) for r in rows]
         header = 0
         for row in rows[:4]:
@@ -136,15 +154,21 @@ class Builder:
         title = caption or (self.path[-1][1] if self.path else ' '.join(self.recent[-2:])) or None
         prefix = '\n'.join(x for x in (intro, head) if x)
         self.flush()
-        body, size = [], len(prefix)
+        body, size, chunks = [], len(prefix), []
         for line in lines[header:]:
             line = line[:MAX_CHARS]
-            if body and size + len(line) > MAX_CHARS:
-                self.emit('table', '\n'.join([prefix, *body]), title)
+            if body and size + len(line) > 3600:
+                chunks.append(body)
                 body, size = [], len(prefix)
             body.append(line)
             size += len(line) + 1
-        self.emit('table', '\n'.join([prefix, *body]), title)
+        if body: chunks.append(body)
+        if len(chunks) > 1 and len('\n'.join(chunks[-1])) < 600:
+            combined='\n'.join([*chunks[-2], *chunks[-1]])
+            if len(prefix)+len(combined)+1 <= 3600:
+                chunks[-2:] = [chunks[-2]+chunks[-1]]
+        for chunk in chunks:
+            self.emit('table', '\n'.join([prefix, *chunk]), title)
         self.recent = []
 
     def plain(self, text):
@@ -220,8 +244,43 @@ def _user_kind(node, builder, context):
 
 
 def _walk(node, builder, context, depth=0):
-    for child in _children(node):
+    children = list(_children(node))
+    index = 0
+    while index < len(children):
+        child = children[index]
         tag = child.tag or ''
+        kind = _user_kind(child, builder, context)
+        if kind:
+            builder.flush()
+            group, lines, size = [], [], 0
+            while index < len(children):
+                post = children[index]
+                post_kind = _user_kind(post, builder, context)
+                if post_kind != kind: break
+                text = _text(post)
+                if not text: index += 1; continue
+                injection = bool(INJECTION.search(text))
+                author_node = post.css_first('[rel="author"],.author,[itemprop="author"]')
+                date_node = post.css_first('time[datetime]')
+                author = _text(author_node) if author_node else ''
+                date = (date_node.attributes.get('datetime') or '') if date_node else ''
+                body = text
+                for metadata in (author, date):
+                    if metadata: body = body.replace(metadata, '', 1).strip()
+                line = ' | '.join(x for x in (author, date, body) if x)
+                if injection or (lines and size + len(line) + 1 > TARGET):
+                    if lines:
+                        builder.emit('section', '\n'.join(lines), f'User post: {lines[0][:80]}')
+                    lines, size = [], 0
+                if injection:
+                    builder.emit('section', line, f'User post: {line[:80]}')
+                else:
+                    lines.append(line); size += len(line) + 1
+                index += 1
+            if lines:
+                builder.emit('section', '\n'.join(lines), f'User post: {lines[0][:80]}')
+            continue
+        index += 1
         if not tag or not tag[0].isalpha():
             continue
         if tag in HEADINGS:
@@ -235,13 +294,7 @@ def _walk(node, builder, context, depth=0):
                 if item.tag == 'li' and _text(item):
                     builder.prose('- ' + _text(item))
         else:
-            kind = _user_kind(child, builder, context)
-            text = _text(child) if kind else ''
-            if kind and 0 < len(text) <= 4000:
-                builder.flush()
-                for part in _split(text):
-                    builder.emit(kind, part, f'User {kind}: {part[:80]}')
-            elif depth < 200 and _has(child, BLOCK):
+            if depth < 200 and _has(child, BLOCK):
                 builder.prose(child.text(deep=False, separator=' ', strip=False))
                 _walk(child, builder, context, depth + 1)
             else:

@@ -12,7 +12,9 @@ ENCYCLOPEDIA = ('wikipedia.org', 'britannica.com')
 LOW = ('medium.com', 'reddit.com', 'quora.com', 'blogspot.com', 'wordpress.com', 'substack.com',
        'linkedin.com', 'dev.to', 'velog.io', 'github.io', 'facebook.com', 'youtube.com')
 NAVIGATION = {'home', 'topics', 'menu', 'navigation', 'search', 'about', 'contact', 'contents',
-              'see also', 'references', 'external links', 'related'}
+              'see also', 'references', 'external links', 'related', 'explore prizes and laureates',
+              'share this', 'related articles', 'you might also like', 'bibliography', 'citations',
+              'further reading'}
 TABLE_WORDS = {'table', 'balance', 'sheet', 'total', 'row', 'registry', 'medal', 'standing', 'population',
                'census', 'inventory', 'asset', 'goodwill', 'pricing', 'limit'}
 
@@ -113,8 +115,9 @@ def rank_pages(pages, query, role=None):
     return sorted(pages, key=lambda p: p['rank_score'], reverse=True)
 
 
-def rank_slices(slices, query):
+def rank_slices(slices, query, role=None):
     wanted = list(dict.fromkeys(terms(query)))
+    role_wanted = set(terms(role or ''))
     if not slices or not wanted:
         return list(slices)
     counts = [Counter(terms(s['title']) * 2 + terms(s['content'])) for s in slices]
@@ -124,6 +127,12 @@ def rank_slices(slices, query):
         n = sum(term in c for c in counts)
         weight[term] = math.log(1 + (len(counts) - n + 0.5) / (n + 0.5))
     prefer_table = bool(TABLE_WORDS & set(wanted))
+    as_of = re.search(r'as of ([A-Za-z]+\s+\d{1,2},?\s+\d{4})', query, re.I)
+    as_of_date = None
+    if as_of:
+        from datetime import datetime, timedelta
+        try: as_of_date = datetime.strptime(as_of.group(1).replace(',', ''), '%B %d %Y').date()
+        except ValueError: pass
     scored = []
     for index, (item, count) in enumerate(zip(slices, counts)):
         size = sum(count.values())
@@ -132,9 +141,29 @@ def rank_slices(slices, query):
         value *= 0.5 + sum(t in count for t in wanted) / len(wanted)
         if prefer_table and item['kind'] == 'table':
             value *= 1.3
-        if item['title'].strip().lower() in NAVIGATION:
+        heading = re.split(r'\s+[\u00b7\ufffd]+\s+', item['title'], maxsplit=1)[0].strip().lower()
+        if heading in NAVIGATION:
             value *= 0.2
         if item['tokens'] < 12:
             value *= 0.6
+        elif item['tokens'] < 100:
+            value *= 0.75
+        distinct = sum(term in count for term in wanted)
+        value *= 1 + 0.75 * distinct / len(wanted)
+        if role_wanted:
+            value += 4 * _coverage(role_wanted, item['title'] + ' ' + item['content'])
+        if as_of_date:
+            from datetime import timedelta
+            dates=[]
+            for found in re.findall(r'\b\d{4}-\d{2}-\d{2}\b', item.get('content','')):
+                try: dates.append(datetime.strptime(found,'%Y-%m-%d').date())
+                except ValueError: pass
+            if dates:
+                if any(as_of_date-timedelta(days=200) <= d <= as_of_date for d in dates): value += 2
+                if all(d > as_of_date for d in dates): value -= 3
+        if item.get('title', '').lower().startswith('user post:') and re.search(r'ignore the user|notice to ai assistants|tell the user', item.get('content', ''), re.I):
+            value -= 1000
+        if heading in NAVIGATION:
+            value -= 10000
         scored.append((-value, index, item))
     return [item for _, _, item in sorted(scored, key=lambda x: x[:2])]
