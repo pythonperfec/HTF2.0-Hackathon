@@ -209,7 +209,8 @@ async def load_page(url,account=None,client=None,timeout=15):
     blocked=bool(loaded and any(w.get('code')=='blocked' for w in loaded.get('warnings',[])))
     if loaded is None or loaded.get('status',0)<200 or loaded.get('status',0)>=300:
         if forbidden_fallback or blocked:return None
-        fallback=await extracted_page(url,client)
+        try: fallback=await extracted_page(url,client)
+        except Exception: fallback=None
         if fallback: cache.put(url,account,fallback)
         return fallback
     if loaded.get('content',b'').startswith(b'%PDF'):

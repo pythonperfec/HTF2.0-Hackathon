@@ -121,3 +121,12 @@ def test_open_returns_inspected_slice_after_page_cache_refresh(monkeypatch):
     assert opened.status_code==200
     assert opened.json()['slice_id']==inspected['slice_id']
     assert 'Original version content.' in opened.json()['content']
+
+def test_inspect_fallback_network_error_returns_warning_instead_of_500(monkeypatch):
+    server.cache.clear(); monkeypatch.setattr(server,'FIXTURE_MODE',False)
+    async def failed_fetch(*args,**kwargs): raise OSError('simulated network failure')
+    async def failed_extract(*args,**kwargs): raise OSError('simulated extraction failure')
+    monkeypatch.setattr(server,'fetch',failed_fetch); monkeypatch.setattr(server,'extracted_page',failed_extract)
+    response=client.post('/inspect',json={'contract':'agent-search/1','url':'https://offline.test/page','query':'invented topic'})
+    assert response.status_code==200
+    assert response.json()['outline']==[] and response.json()['warnings']
