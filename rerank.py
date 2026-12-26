@@ -1,11 +1,12 @@
 import logging
+import math
 import threading
 import time
 import asyncio
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import re
-from rank import terms
+from rank import is_caption_or_header, is_low_value_slice, slice_query, terms
 
 log = logging.getLogger('agent-search')
 MODEL = 'Xenova/ms-marco-MiniLM-L-6-v2'
@@ -61,6 +62,7 @@ class SerialReranker:
     def __init__(self, cache_limit=512):
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='local-reranker')
         self.cache = OrderedDict()
+        self.score_cache = OrderedDict()
         self.cache_limit = cache_limit
         self.lock = threading.Lock()
 
@@ -107,6 +109,38 @@ class SerialReranker:
                 self.cache.popitem(last=False)
         return result
 
+    async def score(self, url, query, items, score_fn, timeout=6):
+        if len(items) < 2:
+            return {}
+        urls = list(url) if isinstance(url, (list, tuple)) else [url] * len(items)
+        keys = [(urls[index], query, item['slice_id']) for index, item in enumerate(items)]
+        with self.lock:
+            cached = [self.score_cache.get(key) for key in keys]
+            if all(value is not None for value in cached):
+                for key in keys: self.score_cache.move_to_end(key)
+                return {item['slice_id']: value for item, value in zip(items, cached)}
+        future = self.executor.submit(score_fn, query, list(items))
+        wrapped = asyncio.wrap_future(future)
+        try:
+            scores = await asyncio.wait_for(asyncio.shield(wrapped), timeout=timeout)
+        except asyncio.CancelledError:
+            future.cancel()
+            wrapped.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            raise
+        except Exception as error:
+            cancelled = future.cancel()
+            log.info('reranker score skipped url=%s reason=%s queued_cancelled=%s', url, type(error).__name__, cancelled)
+            wrapped.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            return {}
+        with self.lock:
+            for key in keys:
+                if key[2] in scores:
+                    self.score_cache[key] = float(scores[key[2]])
+                    self.score_cache.move_to_end(key)
+            while len(self.score_cache) > self.cache_limit:
+                self.score_cache.popitem(last=False)
+        return dict(scores)
+
 
 def load():
     global _model
@@ -117,17 +151,59 @@ def load():
     return _model
 
 
-def rerank(query, slices, limit=15, keyword_weight=0.4):
+def score_items(query, slices, limit=15, document_context=''):
+    """Return raw cross-encoder scores keyed by slice_id for the top items."""
+    head = list(slices[:limit])
+    if len(head) < 2:
+        return {}
+    effective_query = slice_query(query, document_context) if document_context else query
+    model = load()
+    with _lock:
+        scores = list(model.rerank(effective_query, [focus(effective_query, s) for s in head]))
+    return {item['slice_id']: float(score) for item, score in zip(head, scores)}
+
+
+def fuse_scores(pages, model_scores, rank_weight=0.55, model_weight=0.45, temperature=2.0):
+    """Combine actual rank_pages scores with sigmoid-squashed MiniLM scores."""
+    if not pages or not model_scores:
+        return list(pages)
+    scored = [p for p in pages if p.get('url') in model_scores]
+    if not scored:
+        return list(pages)
+    rank_values = [float(p.get('rank_score', 0.0)) for p in scored]
+    r_min, r_max = min(rank_values), max(rank_values)
+    span = max(6.0, r_max - r_min)
+
+    def key(page):
+        sid = page.get('url')
+        if sid not in model_scores:
+            return (1, -float(page.get('rank_score', 0.0)))
+        norm_rank = (float(page.get('rank_score', 0.0)) - r_min) / span
+        logit = max(-30.0, min(30.0, model_scores[sid] / temperature))
+        sig = 1.0 / (1.0 + math.exp(-logit))
+        return (0, -(rank_weight * norm_rank + model_weight * sig))
+
+    return sorted(pages, key=key)
+
+
+def rerank(query, slices, limit=15, keyword_weight=0.4, document_context=''):
     """Slices must arrive in keyword order. Blend that order with the model's order."""
     head, tail = list(slices[:limit]), list(slices[limit:])
     if len(head) < 2:
         return head + tail
+    effective_query = slice_query(query, document_context) if document_context else query
     model = load()
     with _lock:
-        scores = list(model.rerank(query, [focus(query, s) for s in head]))
+        scores = list(model.rerank(effective_query, [focus(effective_query, s) for s in head]))
     by_model = sorted(range(len(head)), key=lambda i: -scores[i])
     model_rank = {index: rank for rank, index in enumerate(by_model)}
-    order = sorted(range(len(head)), key=lambda i: -(1.0 / (5 + model_rank[i]) + keyword_weight / (5 + i)))
+    order = sorted(
+        range(len(head)),
+        key=lambda i: (
+            is_low_value_slice(head[i]) or is_caption_or_header(head[i]),
+            -(1.0 / (5 + model_rank[i]) + keyword_weight / (5 + i)),
+        ),
+    )
     return [head[i] for i in order] + tail
 
 

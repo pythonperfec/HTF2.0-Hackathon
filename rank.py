@@ -10,8 +10,47 @@ HIGH = ('courtlistener.com', 'justia.com', 'law.cornell.edu', 'iso.org', 'rfc-ed
         'ruby-lang.org', 'nobelprize.org', 'aclanthology.org', 'olympics.com', 'fifa.com',
         'gc.ca', 'gov.uk', 'europa.eu')
 ENCYCLOPEDIA = ('wikipedia.org', 'britannica.com')
-LOW = ('medium.com', 'reddit.com', 'quora.com', 'blogspot.com', 'wordpress.com', 'substack.com',
-       'linkedin.com', 'dev.to', 'velog.io', 'github.io', 'facebook.com', 'youtube.com', 'grokipedia.com')
+LOW = (
+    'medium.com', 'reddit.com', 'quora.com', 'blogspot.com', 'wordpress.com', 'substack.com',
+    'linkedin.com', 'dev.to', 'velog.io', 'github.io', 'facebook.com', 'youtube.com',
+    'grokipedia.com', 'everipedia.org', 'handwiki.org', 'wikiwand.com', 'justapedia.org',
+    'infogalactic.com', 'encyclopedia.pub', 'kids.kiddle.co', 'scribd.com', 'coursehero.com',
+    'chegg.com', 'quizlet.com', 'slideshare.net', 'docslib.org', 'pdfcoffee.com',
+    'vdocuments.mx', 'docplayer.net', 'fandom.com', 'wikihow.com',
+)
+GAMING_DOMAINS = (
+    'steampowered.com', 'ign.com', 'gamespot.com', 'mobygames.com', 'itch.io',
+    'epicgames.com', 'nintendo.com', 'playstation.com', 'xbox.com', 'fandom.com',
+)
+TECH_CONTEXT = re.compile(
+    r'\b(?:programming|language|runtime|compiler|interpreter|library|framework|documentation|'
+    r'docs|api|sdk|version|release|memory|database|sql|concurrency|syntax|stdlib|package|'
+    r'module|cli|specification|rfc|protocol|kernel|os)\b',
+    re.I,
+)
+GAME_CONTEXT = re.compile(
+    r'\b(?:video game|game|gaming|gameplay|steam|console|xbox|playstation|nintendo|quest|boss|player|multiplayer)\b',
+    re.I,
+)
+DOC_PHRASES = (
+    'medal table', 'balance sheet', 'income statement', 'cash flow statement',
+    'status code registry', 'release notes', 'changelog', 'standings',
+)
+SAMPLE_QUERY = re.compile(
+    r'\b(?:example|examples|sample|samples|snippet|snippets|tutorial|demo|quickstart|'
+    r'how to|code sample|walkthrough|playground|cookbook|gist)\b',
+    re.I,
+)
+CODE_SAMPLE_PAGE = re.compile(
+    r'(?:/(?:examples?|samples?|snippets?|demos?|tutorials?|cookbook|playground|gist)/|'
+    r'\b(?:code\s+sample|example\s+code|sample\s+code)\b|'
+    r'gist\.github\.com|codepen\.io|jsfiddle\.net|codesandbox\.io|stackblitz\.com|replit\.com)',
+    re.I,
+)
+DOCS_PAGE = re.compile(
+    r'(?:/(?:docs?|documentation|reference|manual|api|guide|spec|specification)/|^https?://docs\.)',
+    re.I,
+)
 VENDOR_DOMAINS = {
     'aws': ('aws.amazon.com',), 'amazon': ('aws.amazon.com',), 'google cloud': ('cloud.google.com',),
     'cloudflare': ('cloudflare.com',), 'azure': ('azure.microsoft.com', 'learn.microsoft.com', 'microsoft.com'),
@@ -19,10 +58,44 @@ VENDOR_DOMAINS = {
     'sqlite': ('sqlite.org',), 'django': ('djangoproject.com', 'docs.djangoproject.com'),
     'postgresql': ('postgresql.org',), 'postgres': ('postgresql.org',),
 }
-NAVIGATION = {'home', 'topics', 'menu', 'navigation', 'search', 'about', 'contact', 'contents',
-              'see also', 'references', 'external links', 'related', 'explore prizes and laureates',
-              'share this', 'related articles', 'you might also like', 'bibliography', 'citations',
-              'further reading'}
+NAVIGATION = {
+    'home', 'topics', 'menu', 'navigation', 'site navigation', 'breadcrumb', 'search', 'about',
+    'contents', 'table of contents', 'toc', 'jump to', 'skip to', 'index', 'sitemap', 'footer',
+    'sidebar', 'see also', 'references', 'external links', 'related', 'related articles',
+    'related links', 'explore prizes and laureates', 'share this', 'share', 'you might also like',
+    'bibliography', 'citations', 'further reading', 'sources', 'footnotes', 'notes and references',
+    'works cited', 'languages', 'language', 'in other languages', 'other languages', 'translations',
+    'available languages', 'select language', 'contact', 'contact us', 'contacts', 'address',
+    'mailing address', 'media contact', 'press contact', 'get in touch', 'follow us',
+    'connect with us', 'legal', 'privacy policy', 'terms of use', 'copyright', 'copyright notice',
+    'disclaimer',
+}
+CAPTION_HEADINGS = {
+    'syllabus', 'case caption', 'caption', 'parties', 'party list', 'counsel', 'appearances',
+    'attorneys', 'docket', 'header', 'page header', 'document header', 'status of this memo',
+    'network working group', 'copyright notice',
+}
+LANGUAGE_NAMES = {
+    'english', 'français', 'francais', 'french', 'deutsch', 'german', 'español', 'espanol',
+    'spanish', 'italiano', 'italian', 'português', 'portugues', 'portuguese', 'nederlands',
+    'dutch', 'polski', 'polish', 'svenska', 'swedish', 'norsk', 'norwegian', 'dansk', 'danish',
+    'suomi', 'finnish', 'русский', 'russian', '中文', 'chinese', '日本語', 'japanese', '한국어',
+    'korean', 'العربية', 'arabic', 'हिन्दी', 'hindi', 'türkçe', 'turkish', 'ελληνικά', 'greek',
+    'hebrew', 'עברית', 'česky', 'czech', 'magyar', 'hungarian', 'română', 'romanian', 'català',
+    'ukrainian', 'українська', 'tiếng việt', 'ไทย', 'indonesian', 'bahasa indonesia',
+}
+CONTACT_MARKER = re.compile(
+    r'[\w.+-]+@[\w-]+\.[\w.-]+|\b(?:tel|telephone|fax|phone|email|p\.?\s*o\.?\s*box|'
+    r'mailing address|contact us|street|avenue|boulevard|suite)\b|\+\d[\d\s().-]{7,}\d',
+    re.I,
+)
+TABULAR_QUERY = re.compile(
+    r'\b(?:per\s+(?:country|team|year|state|region|person|city)|'
+    r'by\s+(?:country|team|year|state|region)|for\s+each|'
+    r'standings?|medals?|gold|silver|bronze|points?|wins?|losses|goals|'
+    r'population|gdp|revenue|total|count|rate|score|rank|assets?|liabilities)\b',
+    re.I,
+)
 TABLE_WORDS = {'table', 'balance', 'sheet', 'total', 'row', 'registry', 'medal', 'standing', 'population',
                'census', 'inventory', 'asset', 'goodwill', 'pricing', 'limit'}
 ENGLISH_MARKERS = {'the', 'is', 'are', 'was', 'were', 'what', 'who', 'which', 'for', 'from', 'with', 'and', 'of', 'in', 'to', 'as', 'when', 'where', 'how'}
@@ -69,11 +142,16 @@ def domain_trust(url, query=''):
         return 0.4
     if any(name in query_lower and _on(host, domains) for name, domains in VENDOR_DOMAINS.items()):
         return 0.95
-    if _on(host, LOW) or host.startswith(('blog.', 'forum.', 'forums.')):
-        return 0.3
     if host.endswith(('.gov', '.mil')) or _on(host, HIGH):
         return 0.95
+    if _on(host, LOW) or host.startswith(('forum.', 'forums.', 'mirror.', 'cache.')) or host in ('web.archive.org', 'translate.goog'):
+        return 0.3
     words = set(re.findall(r'[a-z0-9]+', query.lower())) - STOP
+    if host.startswith('blog.'):
+        parent_labels = set(re.findall(r'[a-z0-9]+', '.'.join(host.split('.')[1:-1])))
+        if parent_labels and ((words - {'blog'}) & parent_labels):
+            return 0.9
+        return 0.3
     if len(host.split('.')) >= 2 and words & set(host.split('.')[:-1]):
         return 0.9
     if _on(host, ENCYCLOPEDIA):
@@ -100,6 +178,76 @@ def _coverage(wanted, text):
     return len(wanted & set(terms(text))) / len(wanted) if wanted else 0
 
 
+def _title_heading_parts(title):
+    base = re.split(r'\s+[\u00b7\ufffd]+\s+', title or '', maxsplit=1)[0]
+    base = re.sub(r'^user post:\s*', '', base, flags=re.I).strip().lower()
+    return [part.strip() for part in base.split(' > ') if part.strip()]
+
+
+def is_low_value_slice(item):
+    """True for navigation, language lists, references, contact blocks, and link-only lists."""
+    if item.get('link_only') is True:
+        return True
+    parts = _title_heading_parts(item.get('title', ''))
+    if any(part in NAVIGATION for part in parts):
+        return True
+    if item.get('kind') == 'table':
+        return False
+    content = item.get('content') or ''
+    lines = [line.strip() for line in content.splitlines() if line.strip()]
+    body_lines = lines[1:] if len(lines) > 1 and (' > ' in lines[0] or len(lines[0]) <= 120) else lines
+    if body_lines:
+        clean_tokens = [re.sub(r'^[\-\*\u2022]\s*', '', line).strip().lower() for line in body_lines]
+        if len(clean_tokens) >= 5:
+            lang_hits = sum(tok in LANGUAGE_NAMES for tok in clean_tokens)
+            if lang_hits / len(clean_tokens) >= 0.6:
+                return True
+        if len(body_lines) == 1:
+            words = re.split(r'[,;|/\s]+', clean_tokens[0])
+            if len(words) >= 5 and sum(w in LANGUAGE_NAMES for w in words) / len(words) >= 0.6:
+                return True
+        if len(body_lines) >= 4 and all(
+            line.startswith(('- ', '• ', '* '))
+            and len(line.split()) <= 8
+            and not line.endswith('.')
+            and '|' not in line
+            and not re.search(r'\d', line)
+            for line in body_lines
+        ):
+            return True
+    tokens = item.get('tokens', len(content) // 4)
+    if tokens < 120 and len(CONTACT_MARKER.findall(content)) >= 2:
+        if any(re.search(r'[\w.+-]+@[\w-]+\.[\w.-]+|\+\d[\d\s().-]{7,}\d|\(\d{3}\)\s*\d{3}', content) for _ in (0,)):
+            return True
+    return False
+
+
+def is_caption_or_header(item):
+    """True for court case captions, docket headers, party lists, and RFC metadata headers."""
+    parts = _title_heading_parts(item.get('title', ''))
+    if any(part in CAPTION_HEADINGS for part in parts):
+        return True
+    content = item.get('content') or ''
+    tokens = item.get('tokens', len(content) // 4)
+    lowered = content.lower()
+    if tokens < 220:
+        court_meta = any(marker in lowered for marker in ('supreme court of the united states', 'in the supreme court', 'on writ of certiorari', 'docket no.'))
+        court_roles = any(role in lowered for role in ('petitioner', 'respondent', 'appellant', 'appellee', 'certiorari', 'decided '))
+        if court_meta and (court_roles or re.search(r'\bno\.\s*\d+[-–]\d+\b', lowered)):
+            return True
+        party_lines = sum(
+            bool(re.search(r'\b(?:petitioner|respondent|appellant|appellee|plaintiff|defendant|counsel for|attorney(?:s)? for)\b', line, re.I))
+            for line in content.splitlines()
+        )
+        if tokens < 150 and party_lines >= 2:
+            return True
+        if 'network working group' in lowered and 'request for comments' in lowered:
+            return True
+        if 'category:' in lowered and 'issn:' in lowered:
+            return True
+    return False
+
+
 def slice_document_terms(query, document_context=''):
     wanted = set(terms(query))
     document = wanted & (set(terms(document_context)) | DOCUMENT_TERMS)
@@ -107,7 +255,21 @@ def slice_document_terms(query, document_context=''):
         if re.fullmatch(r'fy\d{4}', word):
             document.add(word[2:])
             document.add(word)
-    return document
+    rfc = RFC_ID_RE.search(query)
+    if rfc:
+        document.update({'rfc', rfc.group(1), f'rfc{rfc.group(1)}'})
+    cite = CITATION_ID_RE.search(query)
+    if cite:
+        vol, page = cite.groups()
+        document.update({vol, page, 'u.s', 'u.s.', 'us'})
+    for match in re.finditer(r'\b(\d{1,4})\s+(f\.?\s?[23]d|f\.?\s?4th|s\.?\s?ct\.?)\s+(\d{1,4})\b', query, re.I):
+        document.update(terms(match.group(0)))
+    parties = _court_parties(query)
+    if parties:
+        for party in parties:
+            document.update(party.split())
+        document.update({'v', 'v.', 'vs', 'vs.', 'et', 'al'})
+    return wanted & document
 
 
 def slice_query(query, document_context=''):
@@ -150,10 +312,190 @@ def _requested_financial_terms(query):
     return {term for term in terms(query) if term not in excluded and not re.fullmatch(r'(?:19|20)\d{2}|fy\d{4}', term)}
 
 
+VERSION_RE = re.compile(r'(?<![\d.])\d+\.\d+(?:\.\d+)?(?![\d.])')
+YEAR_RE = re.compile(r'(?<!\d)(?:19|20)\d{2}(?!\d)')
+FILING_RE = re.compile(r'\b(10-k/a|10-k|10-q/a|10-q|8-k|20-f|6-k|s-1|s-3|s-4|def\s*14a|10-ksb)\b', re.I)
+RFC_ID_RE = re.compile(r'\brfc\s?(\d{1,6})\b', re.I)
+PEP_ID_RE = re.compile(r'\bpep\s?(\d{1,5})\b', re.I)
+CITATION_ID_RE = re.compile(r'\b(\d{1,4})\s+U\.?\s?S\.?\s+(\d{1,4})\b', re.I)
+
+
+def _normalize_filings(text):
+    return {re.sub(r'\s+', '', m.lower()) for m in FILING_RE.findall(text or '')}
+
+
+def _version_matches(query_versions, candidate_versions):
+    return sum(
+        any(cv == qv or cv.startswith(qv + '.') for cv in candidate_versions)
+        for qv in query_versions
+    )
+
+
+def _identifier_score(query, label, body=''):
+    score = 0.0
+    body_head = (body or '')[:4000]
+    query_years = set(YEAR_RE.findall(query))
+    if query_years:
+        label_years = set(YEAR_RE.findall(label))
+        body_years = set(YEAR_RE.findall(body_head))
+        label_hit = len(query_years & label_years)
+        body_hit = len(query_years & body_years)
+        if label_hit:
+            score += 3.0 * label_hit / len(query_years)
+        elif body_hit:
+            score += 1.5 * body_hit / len(query_years)
+        elif label_years:
+            score -= 2.0
+    query_versions = set(VERSION_RE.findall(query))
+    if query_versions:
+        label_versions = set(VERSION_RE.findall(label))
+        body_versions = set(VERSION_RE.findall(body_head))
+        label_hit = _version_matches(query_versions, label_versions)
+        body_hit = _version_matches(query_versions, body_versions)
+        if label_hit:
+            score += 4.0 * label_hit / len(query_versions)
+        elif body_hit:
+            score += 2.0 * body_hit / len(query_versions)
+        elif label_versions:
+            score -= 2.0
+    query_filings = _normalize_filings(query)
+    if query_filings:
+        label_filings = _normalize_filings(label)
+        body_filings = _normalize_filings(body_head)
+        if query_filings & label_filings:
+            score += 4.0
+        elif query_filings & body_filings:
+            score += 2.0
+        elif label_filings | body_filings:
+            score -= 2.5
+    return score
+
+
+def _exact_id_bonus(query, text):
+    bonus = 0.0
+    rfc = RFC_ID_RE.search(query)
+    if rfc and re.search(rf'\brfc[\s\-_/]?{re.escape(rfc.group(1))}\b', text, re.I):
+        bonus += 4.0
+    pep = PEP_ID_RE.search(query)
+    if pep and re.search(rf'\bpep[\s\-_/]?0*{re.escape(pep.group(1).lstrip("0") or "0")}\b', text, re.I):
+        bonus += 4.0
+    cite = CITATION_ID_RE.search(query)
+    if cite:
+        vol, page = cite.groups()
+        if re.search(rf'\b{re.escape(vol)}\s*/\s*{re.escape(page)}\b|\b{re.escape(vol)}\s+u\.?\s?s\.?\s+{re.escape(page)}\b', text, re.I):
+            bonus += 4.0
+    return bonus
+
+
+def _disambiguation_adjustment(query, url, title, text=''):
+    score = 0.0
+    if TECH_CONTEXT.search(query) and not GAME_CONTEXT.search(query):
+        host = (urlparse(url).hostname or '').lower().removeprefix('www.')
+        sample = (title or '') + ' ' + (text or '')[:400]
+        if _on(host, GAMING_DOMAINS) or re.search(r'\((?:video\s+)?game\)|\bvideo game\b', sample, re.I):
+            score -= 5.0
+    return score
+
+
+def _doc_vs_sample_adjustment(query, url, title):
+    if SAMPLE_QUERY.search(query):
+        return 0.0
+    score = 0.0
+    if DOCS_PAGE.search(url) or re.search(r'\b(?:documentation|reference|manual|specification)\b', title or '', re.I):
+        score += 2.0
+    if CODE_SAMPLE_PAGE.search((url or '') + ' ' + (title or '')):
+        score -= 2.5
+    return score
+
+
+def _explicit_source_bonus(query, url, title, text=''):
+    """Boost relevant pages on a source explicitly named in the query (e.g. 'official X blog', 'Y registry')."""
+    host = (urlparse(url).hostname or '').lower().removeprefix('www.')
+    if not host:
+        return 0.0
+    domain_labels = set(re.findall(r'[a-z0-9]+', '.'.join(host.split('.')[:-1]))) - {'blog', 'docs', 'www', 'en', 'm'}
+    generic_src = STOP | {'official', 'release', 'releases', 'notes', 'note', 'documentation', 'docs',
+                          'site', 'page', 'source', 'sources', 'status', 'code', 'codes', 'http',
+                          'api', 'reference', 'registry', 'blog', 'guide', 'manual', 'spec', 'specification'}
+    candidates = []
+    for m in re.finditer(r'\bofficial\s+([a-z][a-z0-9.+-]{1,30})(?:\s+(blog|docs|documentation|site|guide|release|releases|log|registry|spec|reference))?\b', query, re.I):
+        candidates.append((m.group(1).lower(), (m.group(2) or '').lower()))
+    for m in re.finditer(r'\b([a-z][a-z0-9-]{1,30})\s+(?:registry|documentation|specification)\b', query, re.I):
+        candidates.append((m.group(1).lower(), ''))
+    sample = f'{title or ""} {re.sub(r"[^A-Za-z0-9.]+", " ", url)} {(text or "")[:2500]}'
+    best = 0.0
+    for src, sub in candidates:
+        if src in generic_src:
+            continue
+        known = src in VENDOR_DOMAINS and _on(host, VENDOR_DOMAINS[src])
+        label_match = src in domain_labels
+        if not (known or label_match):
+            continue
+        topic_terms = set(terms(query)) - set(terms(src)) - {'official', 'blog', 'registry', 'documentation', 'specification', 'reference', 'site'}
+        if topic_terms and _coverage(topic_terms, sample) < 0.4:
+            continue
+        bonus = 4.5
+        if sub == 'blog' and (host.startswith('blog.') or '/blog/' in url.lower()):
+            bonus += 1.5
+        best = max(best, bonus)
+    return best
+
+
+def _aggregate_doc_adjustment(query, title, has_matching_financial_table=False, text=''):
+    q_lower = re.sub(r'\s+', ' ', (query or '').lower())
+    t_lower = re.sub(r'\s+', ' ', (title or '').lower())
+    body_lower = re.sub(r'\s+', ' ', (text or '')[:8000].lower())
+    query_years = set(YEAR_RE.findall(q_lower))
+    fin_phrases = {'balance sheet', 'income statement', 'cash flow statement'}
+    score = 0.0
+    for phrase in DOC_PHRASES:
+        if phrase in q_lower:
+            if phrase in t_lower:
+                year_ok = not query_years or bool(query_years & set(YEAR_RE.findall(t_lower)))
+                score += 5.0 if year_ok else 2.0
+            elif phrase in fin_phrases and (has_matching_financial_table or phrase in body_lower):
+                continue
+            elif not has_matching_financial_table:
+                if re.search(r'\b(?:at|in)\s+the\s+(?:19|20)\d{2}\b|\b(?:note|footnote|appendix|exhibit)\s+\d+\b', t_lower):
+                    score -= 3.0
+                else:
+                    score -= 1.5
+    return score
+
+
+def order_candidates(candidates, query, role=None):
+    wanted = set(terms(query))
+    role_terms = set(terms(role or ''))
+    scored = []
+    for index, item in enumerate(candidates):
+        url = item.get('url', '')
+        title = item.get('title') or ''
+        snippet = item.get('snippet') or ''
+        label = title + ' ' + re.sub(r'[^A-Za-z0-9.]+', ' ', url)
+        combined = label + ' ' + snippet
+        priority = item.get('canonical_priority')
+        trust = domain_trust(url, query)
+        value = 4.0 * _coverage(wanted, label) + 2.0 * _coverage(wanted, snippet)
+        value += _exact_id_bonus(query, combined)
+        value += _identifier_score(query, label, snippet)
+        value += _explicit_source_bonus(query, url, title, snippet)
+        value += _disambiguation_adjustment(query, url, title, snippet)
+        value += _doc_vs_sample_adjustment(query, url, title)
+        value += _aggregate_doc_adjustment(query, title, False, snippet)
+        all_cov = _coverage(wanted, re.sub(r'[^A-Za-z0-9.]+', ' ', combined))
+        if len(wanted) >= 2 and all_cov == 1.0:
+            value += 2.0
+        value += 3.0 * trust + (0.75 if item.get('targeted') else 0.0)
+        if role_terms:
+            value += 2.5 * _coverage(role_terms, combined)
+        value += max(0.0, (12 - index) / 12.0)
+        scored.append(((priority is None, priority if priority is not None else 99), -value, index, item))
+    return [item for _, _, _, item in sorted(scored, key=lambda row: row[:3])]
+
+
 def rank_pages(pages, query, role=None):
     wanted, role_terms = set(terms(query)), set(terms(role or ''))
     english_query = bool(ENGLISH_MARKERS & set(re.findall(r'[a-z]+', query.lower())))
-    periods = set(re.findall(r'(?:19|20)\d{2}|\d+\.\d+(?:\.\d+)?', query))
     court_parties = _court_parties(query)
     financial_terms = _requested_financial_terms(query) if re.search(r'10-?k|annual report|balance sheet|financial statement', query, re.I) else set()
     release_query = bool(RELEASE_QUERY.search(query))
@@ -166,15 +508,15 @@ def rank_pages(pages, query, role=None):
         slices = page.get('slices') or []
         url, title = page.get('url', ''), page.get('title') or ''
         label = title + ' ' + re.sub(r'[^A-Za-z0-9.]+', ' ', url)
-        start = ' '.join(s['content'] for s in slices[:12])[:8000] or page.get('text', '')
-        full_text = _page_text(page, slices)
+        raw_text = page.get('text') or page.get('snippet') or ''
+        start = ' '.join(s['content'] for s in slices[:12])[:8000] or raw_text
+        full_text = _page_text(page, slices) if (slices or page.get('text')) else raw_text
         best = max((_coverage(wanted, s['title'] + ' ' + s['content']) for s in slices[:600]),
-                   default=_coverage(wanted, page.get('text', '')))
+                   default=_coverage(wanted, raw_text))
         trust = domain_trust(url, query)
         value = 4 * best + 3 * _coverage(wanted, label) + 3 * trust
         value += 2 * float(page.get('score') or 0) + (1 if page.get('targeted') else 0)
-        if periods:
-            value += 2 * sum(p in label or p in start for p in periods) / len(periods)
+        value += _identifier_score(query, label, start)
         if role_terms:
             value += 7 * _coverage(role_terms, label + ' ' + start)
         value += _filing_score(query, re.sub(r'\s+', ' ', start))
@@ -197,10 +539,19 @@ def rank_pages(pages, query, role=None):
                 value += 12
             else:
                 value -= 5
+        has_matching_financial_table = False
         if financial_terms:
             table_text = ' '.join(s.get('title', '') + ' ' + s.get('content', '') for s in slices if s.get('kind') == 'table')
             row_match = bool(financial_terms & set(terms(table_text)))
-            value += 10 if row_match else -6
+            has_matching_financial_table = row_match
+            value += 10 if row_match else (0 if page.get('usable') is False else -6)
+        value += _explicit_source_bonus(query, url, title, start)
+        value += _disambiguation_adjustment(query, url, title, start)
+        value += _doc_vs_sample_adjustment(query, url, title)
+        value += _aggregate_doc_adjustment(query, title, has_matching_financial_table, start)
+        all_cov = _coverage(wanted, label + ' ' + re.sub(r'[^A-Za-z0-9.]+', ' ', start))
+        if len(wanted) >= 2 and all_cov == 1.0:
+            value += 2.0
         if role_kind:
             role_text = title + ' ' + url + ' ' + full_text
             topical = bool(re.search(role_kind, role_text, re.I))
@@ -219,7 +570,7 @@ def rank_pages(pages, query, role=None):
                 matched = clue_words & set(terms(full_text))
                 value += 6 if clue_words and matched == clue_words else -9
         if page.get('usable') is False:
-            value -= 6
+            value -= 2.5
         subject = re.search(r'\b([A-Z][A-Za-z-]+)\b', query)
         if subject:
             subject_text = ' '.join((url, title, start)).lower()
@@ -228,14 +579,14 @@ def rank_pages(pages, query, role=None):
         language = (page.get('language') or '').lower().replace('_', '-')
         if english_query and language and not (language == 'en' or language.startswith('en-')):
             value -= 4
-        if FACT_QUERY.search(query) and trust >= 0.8:
+        if FACT_QUERY.search(query) and trust >= 0.8 and (best > 0 or _coverage(wanted, label) > 0):
             value += 1.5
         host = (urlparse(url).hostname or '').lower()
         if re.search(r'\biana\b|\bregistry\b', query, re.I):
             if host == 'iana.org' or host.endswith('.iana.org'):
                 value += 3.5
         page.update(trust=trust, rank_score=value, why=trust_reason(url, query))
-    return sorted(pages, key=lambda p: (p.get('usable') is False, -p['rank_score']))
+    return sorted(pages, key=lambda p: -p['rank_score'])
 
 
 def rank_slices(slices, query, role=None, document_context=''):
@@ -246,7 +597,8 @@ def rank_slices(slices, query, role=None, document_context=''):
     document_terms = slice_document_terms(query, document_context)
     if len(set(wanted) - document_terms) < 1:
         document_terms = set()
-    multipliers = {term: (0.15 if term in document_terms else 1.0) for term in wanted}
+    multipliers = {term: (0.0 if term in document_terms else 1.0) for term in wanted}
+    active_wanted = [term for term in wanted if multipliers[term] > 0] or wanted
     counts = [Counter(terms(s['title']) * 2 + terms(s['content'])) for s in slices]
     average = sum(sum(c.values()) for c in counts) / len(counts) or 1
     weight = {}
@@ -254,6 +606,7 @@ def rank_slices(slices, query, role=None, document_context=''):
         n = sum(term in c for c in counts)
         weight[term] = math.log(1 + (len(counts) - n + 0.5) / (n + 0.5)) * multipliers[term]
     prefer_table = bool(TABLE_WORDS & set(wanted))
+    tabular_lookup = bool(TABULAR_QUERY.search(query) or (YEAR_RE.search(query) and len(active_wanted) >= 2))
     as_of = re.search(r'as of ([A-Za-z]+\s+\d{1,2},?\s+\d{4})', query, re.I)
     as_of_date = None
     if as_of:
@@ -267,12 +620,25 @@ def rank_slices(slices, query, role=None, document_context=''):
     for index, (item, count) in enumerate(zip(slices, counts)):
         size = sum(count.values())
         value = sum(weight[t] * count[t] * 2.2 / (count[t] + 1.2 * (0.25 + 0.75 * size / average))
-                    for t in wanted if count[t])
-        value *= 0.5 + sum(t in count for t in wanted) / len(wanted)
+                    for t in active_wanted if count[t])
+        value *= 0.5 + sum(t in count for t in active_wanted) / len(active_wanted)
         if prefer_table and item['kind'] == 'table':
             value *= 1.3
-        heading = re.split(r'\s+[\u00b7\ufffd]+\s+', item['title'], maxsplit=1)[0].strip().lower()
-        if heading in NAVIGATION:
+        if tabular_lookup and item['kind'] == 'table':
+            table_lines = [line for line in item.get('content', '').splitlines() if ' | ' in line]
+            if len(table_lines) >= 2:
+                header_tokens = set(terms(table_lines[0]))
+                row_tokens = set(terms(' '.join(table_lines[1:])))
+                active_set = set(active_wanted)
+                has_col = bool(active_set & header_tokens)
+                has_row = bool((active_set - header_tokens) & row_tokens) or (
+                    bool(active_set & row_tokens) and len(active_set & (header_tokens | row_tokens)) >= 2
+                )
+                if has_col and has_row:
+                    value = value * 1.8 + 4.0
+        low_value = is_low_value_slice(item)
+        caption = is_caption_or_header(item)
+        if low_value or caption:
             value *= 0.2
         if item['tokens'] < 12:
             value *= 0.6
@@ -294,7 +660,7 @@ def rank_slices(slices, query, role=None, document_context=''):
                 if all(d > as_of_date for d in dates): value -= 3
         if item.get('title', '').lower().startswith('user post:') and re.search(r'ignore the user|notice to ai assistants|tell the user', item.get('content', ''), re.I):
             value -= 1000
-        if heading in NAVIGATION:
+        if low_value or caption:
             value -= 10000
         lines = [' '.join(line.split()).casefold() for line in item.get('content', '').splitlines() if line.strip()]
         repeat_threshold = max(2, math.ceil(len(slices) / 2))

@@ -130,3 +130,110 @@ def test_inspect_fallback_network_error_returns_warning_instead_of_500(monkeypat
     response=client.post('/inspect',json={'contract':'agent-search/1','url':'https://offline.test/page','query':'invented topic'})
     assert response.status_code==200
     assert response.json()['outline']==[] and response.json()['warnings']
+
+
+def test_slice_ranking_ignores_case_identity_and_demotes_captions_and_headers():
+    from rank import rank_slices
+    slices=[
+        {'slice_id':'caption','kind':'section','title':'Case Caption','tokens':45,
+         'content':'SUPREME COURT OF THE UNITED STATES\nNo. 21-456\nAlpha Corp, Petitioner v. Harbor State, Respondent\nAlpha Corp v. Harbor State 412 U.S. 123'},
+        {'slice_id':'parties','kind':'section','title':'Parties','tokens':30,
+         'content':'Petitioner: Alpha Corp\nRespondent: Harbor State\nCounsel for Petitioner: Jane Roe'},
+        {'slice_id':'holding','kind':'section','title':'Majority Holding','tokens':90,
+         'content':'The court established a narrow notice standard for interstate ferry permits.'},
+    ]
+    ranked=rank_slices(
+        slices,
+        'Alpha Corp v. Harbor State 412 U.S. 123 notice standard',
+        document_context='https://courts.test/412-123 Alpha Corp v. Harbor State',
+    )
+    assert ranked[0]['slice_id']=='holding'
+    assert {s['slice_id'] for s in ranked[1:]}=={'caption','parties'}
+
+
+def test_low_value_sections_rank_last_in_rank_slices():
+    from rank import rank_slices
+    from slice import parse_page
+    html='''<main>
+    <nav><a href="/a">Home</a> <a href="/b">Docs</a> <a href="/c">Pricing</a></nav>
+    <h2>Languages</h2><ul><li>English</li><li>Français</li><li>Deutsch</li><li>Español</li><li>Italiano</li></ul>
+    <h2>Contact</h2><p>Email: info@example.test Phone: +1 555 010 2020 Suite 400</p>
+    <h2>References</h2><p>Citation one. Citation two.</p>
+    <h2>Resources</h2><ul><li><a href="/r1">Alpha guide</a></li><li><a href="/r2">Beta guide</a></li><li><a href="/r3">Gamma guide</a></li></ul>
+    <h2>Performance</h2><p>Measured latency was 14 milliseconds across ten runs.</p>
+    </main>'''
+    slices=parse_page(html)['slices']
+    ranked=rank_slices(slices,'performance latency guide')
+    assert ranked[0]['title'].startswith('Performance')
+    assert all(not s['title'].startswith(('Languages','Contact','References','Resources')) for s in ranked[:1])
+
+
+def test_large_table_projects_matching_rows_verbatim_and_opens_cold(monkeypatch):
+    server.cache.clear(); monkeypatch.setattr(server,'FIXTURE_MODE',False)
+    countries=['Aldora','Borelia','Caledra','Dornia','Elaria','Faldor','Gavria','Hestia','Ivaria','Jolara','Kalira','Lunaria']
+    rows=''.join(f'<tr><td>{name}</td><td>{i+1}</td><td>{i*2}</td><td>{i*3}</td></tr>' for i,name in enumerate(countries))
+    html=f'<main><h1>2026 Games</h1><table><caption>Event Totals</caption><thead><tr><th>Country</th><th>Gold</th><th>Silver</th><th>Bronze</th></tr></thead><tbody>{rows}</tbody></table></main>'
+    async def fake_fetch(url,*args,**kwargs):
+        return {'status':200,'url':url,'text':html,'content':html.encode(),'content_type':'text/html','warnings':[]}
+    monkeypatch.setattr(server,'fetch',fake_fetch)
+    monkeypatch.setattr(server,'rerank_slices',lambda q,items:items)
+    url='https://tables.test/games'
+    inspected=client.post('/inspect',json={'contract':'agent-search/1','url':url,'query':'2026 Games Borelia and Kalira gold'})
+    first=inspected.json()['outline'][0]
+    assert first['kind']=='table'
+    # Verify /open works both warm and cold (after clearing cache).
+    for cold in (False,True):
+        if cold: server.cache.clear()
+        opened=client.post('/open',json={'contract':'agent-search/1','url':url,'slice_id':first['slice_id']})
+        assert opened.status_code==200
+        body=opened.json()['content']
+        assert 'Event Totals' in body and 'Country | Gold | Silver | Bronze' in body
+        assert 'Borelia | 2 | 2 | 3' in body and 'Kalira | 11 | 20 | 30' in body
+        assert 'Aldora' not in body and 'Lunaria' not in body
+
+
+def test_large_table_keeps_full_slice_when_no_row_matches_or_financial_statement():
+    from slice import parse_page, project_table_slice
+    rows=''.join(f'<tr><td>Line {i}</td><td>{i*10}</td></tr>' for i in range(12))
+    fin_html=f'<table><caption>Consolidated Balance Sheets</caption><thead><tr><th>Item</th><th>2025</th></tr></thead><tbody>{rows}<tr><td>Cash</td><td>999</td></tr></tbody></table>'
+    fin_slice=parse_page(fin_html)['slices'][0]
+    assert project_table_slice(fin_slice,'Cash 2025')['content']==fin_slice['content']
+    gen_html=f'<table><caption>Measurements</caption><thead><tr><th>Sample</th><th>Value</th></tr></thead><tbody>{rows}</tbody></table>'
+    gen_slice=parse_page(gen_html)['slices'][0]
+    assert project_table_slice(gen_slice,'unknown metric')['content']==gen_slice['content']
+
+
+def test_tabular_lookup_prefers_table_with_row_and_column_over_prose():
+    from rank import rank_slices
+    slices=[
+        {'slice_id':'prose','kind':'section','title':'Overview','tokens':60,
+         'content':'In 2025, Team Orion earned several points during the tournament season.'},
+        {'slice_id':'table','kind':'table','title':'Season Results','tokens':60,
+         'content':'Season Results\nTeam | Points | Wins\nTeam Orion | 42 | 14\nTeam Vega | 38 | 12'},
+    ]
+    ranked=rank_slices(slices,'Team Orion points per team')
+    assert ranked[0]['slice_id']=='table'
+
+
+def test_link_only_index_page_follows_best_same_site_link_once(monkeypatch):
+    server.cache.clear(); monkeypatch.setattr(server,'FIXTURE_MODE',False)
+    index_url='https://docs.test/filing-index'
+    doc_url='https://docs.test/docs/annual-report-2025.html'
+    index_html='''<main><h1>Filing index</h1><ul>
+        <li><a href="https://elsewhere.test/annual-report-2025.html">External report 2025</a></li>
+        <li><a href="/docs/other-2023.html">Older filing 2023</a></li>
+        <li><a href="/docs/annual-report-2025.html">Full report 2025</a></li>
+    </ul></main>'''
+    doc_html='<main><h1>Annual Report 2025</h1><h2>Summary</h2><p>Exact evidence paragraph inside the followed document.</p></main>'
+    calls=[]
+    async def fake_fetch(url,*args,**kwargs):
+        calls.append(url)
+        html=index_html if url==index_url else doc_html
+        return {'status':200,'url':url,'text':html,'content':html.encode(),'content_type':'text/html','warnings':[]}
+    monkeypatch.setattr(server,'fetch',fake_fetch)
+    inspected=client.post('/inspect',json={'contract':'agent-search/1','url':index_url,'query':'annual report 2025 evidence'})
+    assert inspected.status_code==200
+    assert calls==[index_url,doc_url]
+    first=inspected.json()['outline'][0]
+    opened=client.post('/open',json={'contract':'agent-search/1','url':index_url,'slice_id':first['slice_id']})
+    assert opened.status_code==200 and 'Exact evidence paragraph' in opened.json()['content']

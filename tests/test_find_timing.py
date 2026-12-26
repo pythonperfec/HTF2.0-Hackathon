@@ -16,14 +16,14 @@ def test_eight_slow_pages_are_parallel(monkeypatch):
     start=time.monotonic(); out=asyncio.run(server.find(request()))
     assert time.monotonic()-start<6 and len(out['results'])>=3
 
-def test_three_find_calls_with_never_responding_pages_finish_under_10s(monkeypatch):
+def test_three_find_calls_with_never_responding_pages_finish_under_14s(monkeypatch):
     async def fake_search(*a): return [{'url':'https://slow.test','title':'t','snippet':'fallback topic'}]
     async def fake_fetch(*a,**kw): await asyncio.sleep(30)
     monkeypatch.setattr(server,'search',fake_search); monkeypatch.setattr(server,'fetch',fake_fetch)
     monkeypatch.setattr(server,'FIXTURE_MODE',False)
     async def run_all(): return await asyncio.gather(*[server.find(request()) for _ in range(3)])
     start=time.monotonic(); outputs=asyncio.run(run_all())
-    assert time.monotonic()-start<10 and all(len(out['results'])==1 for out in outputs)
+    assert time.monotonic()-start<14 and all(len(out['results'])==1 for out in outputs)
 
 def test_five_find_calls_succeed_concurrently(monkeypatch):
     async def fake_search(*a): return [{'url':'https://quick.test','title':'t','snippet':'topic'}]
@@ -36,7 +36,7 @@ def test_five_find_calls_succeed_concurrently(monkeypatch):
     outputs=asyncio.run(run_all())
     assert all(len(x['results'])==1 for x in outputs)
 
-def test_find_cancels_other_fetches_after_three_pages(monkeypatch):
+def test_find_waits_for_top_eight_and_cancels_at_budget(monkeypatch):
     started=[]; cancelled=[]
     async def fake_search(*a):
         return [{'url':f'https://cancel{i}.test','title':str(i),'snippet':f'topic fallback {i}'} for i in range(6)]
@@ -54,9 +54,10 @@ def test_find_cancels_other_fetches_after_three_pages(monkeypatch):
     monkeypatch.setattr(server,'search',fake_search); monkeypatch.setattr(server,'fetch',fake_fetch)
     monkeypatch.setattr(server,'rerank_cached',no_rerank); monkeypatch.setattr(server,'FIXTURE_MODE',False)
     start=time.monotonic(); out=asyncio.run(server.find(request()))
-    assert time.monotonic()-start<1
-    assert len(out['results'])==6
-    assert cancelled
+    elapsed=time.monotonic()-start
+    assert elapsed>=10.5 and elapsed<14
+    assert len(started)==6 and len(out['results'])==6
+    assert len(cancelled)==3
 
 def test_timeout_ranks_loaded_pages_and_keeps_canonical_results_first(monkeypatch):
     ordered_input=[]; rank_calls=0

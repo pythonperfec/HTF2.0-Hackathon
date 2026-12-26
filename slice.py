@@ -17,6 +17,27 @@ DATA_CELL = re.compile(r'\d{4}-\d{2}-\d{2}|(?:[A-Za-z]+\s+)?v?\d+\.\d+\.\d+')
 YEAR = re.compile(r'(?:19|20)\d{2}')
 SECTION = re.compile(r'\d+(?:\.\d+)*\.?\s{1,3}[A-Z][^.]{2,80}')
 KEEP_LINES = re.compile(r'\S\s{3,}\S|\d[\d,.]*\s+[($]*\d')
+FINANCIAL_STATEMENT = re.compile(
+    r'\b(?:balance sheets?|income statements?|statements? of operations|'
+    r'statements? of cash flows?|cash flow statements?|'
+    r'statements? of (?:stockholders|shareholders)\'? equity|'
+    r'statements? of comprehensive income|financial position|'
+    r'consolidated statements?|condensed consolidated|'
+    r'operating activities|investing activities|financing activities|'
+    r'total assets|total liabilities|gross profit|operating income|net income|'
+    r'earnings per share|cost of revenue|cost of sales)\b',
+    re.I,
+)
+SKIP_LINK_EXTENSIONS = ('.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.ico', '.zip', '.gz', '.tar',
+                        '.mp4', '.mov', '.mp3', '.wav', '.css', '.js', '.json', '.xml', '.rss')
+NAV_LINK_TEXT = {'home', 'back', 'next', 'previous', 'prev', 'menu', 'help', 'faq', 'search', 'skip', 'top',
+                 'login', 'log in', 'sign in', 'sign up', 'register', 'logout', 'privacy', 'terms', 'contact',
+                 'about', 'cookies', 'share', 'print'}
+DOC_LINK_HINT = re.compile(
+    r'(?:\.pdf\b|\.html?\b|full[\s\-_]?text|document|download|view\s+(?:report|pdf|document|case|opinion)|'
+    r'report|filing|opinion|10-[kq]|specification|\brfc\b|/doc(?:s)?/|/archive(?:s)?/)',
+    re.I,
+)
 
 
 def _squash(text):
@@ -88,11 +109,12 @@ class Builder:
     def __init__(self, date=None):
         self.slices, self.path, self.buffer, self.recent = [], [], [], []
         self.size, self.date = 0, date
+        self.buf_link_only = True
 
     def where(self):
         return ' > '.join(text for _, text in self.path)
 
-    def emit(self, kind, content, title=None):
+    def emit(self, kind, content, title=None, link_only=False):
         content = content.strip()
         if not content:
             return
@@ -107,15 +129,18 @@ class Builder:
             if len(labels) > 1 and labels[-1] != labels[0]: distinct += '–' + labels[-1]
         else:
             distinct = ' '.join(content.split()[:8])
-        self.slices.append({
+        item = {
             'slice_id': f'{len(self.slices) + 1}-{digest}', 'kind': kind,
             'title': f'{base_title} · {distinct}'[:159],
-            'tokens': max(1, len(full) // 4), 'content': full, 'date': self.date, 'warnings': []})
+            'tokens': max(1, len(full) // 4), 'content': full, 'date': self.date, 'warnings': []}
+        if link_only:
+            item['link_only'] = True
+        self.slices.append(item)
 
     def flush(self):
         if self.buffer:
-            self.emit('section', '\n'.join(self.buffer))
-        self.buffer, self.size = [], 0
+            self.emit('section', '\n'.join(self.buffer), link_only=self.buf_link_only)
+        self.buffer, self.size, self.buf_link_only = [], 0, True
 
     def heading(self, level, text):
         self.flush()
@@ -123,13 +148,17 @@ class Builder:
         if text:
             self.path = [p for p in self.path if p[0] < level] + [(level, text[:150])]
 
-    def prose(self, text, keep=False):
+    def prose(self, text, keep=False, link_only=False):
         text = text if keep else _squash(text)
         if not text.strip():
             return
         for part in _split(text, max(1, MAX_CHARS - len(self.where()) - 1), TARGET):
             if self.buffer and self.size + len(part) > TARGET:
                 self.flush()
+            if not self.buffer:
+                self.buf_link_only = link_only
+            else:
+                self.buf_link_only = self.buf_link_only and link_only
             self.buffer.append(part)
             self.size += len(part)
         self.recent = (self.recent + [text])[-3:] if len(text) <= 200 else []
@@ -317,15 +346,31 @@ def _walk(node, builder, context, depth=0):
         elif tag == 'pre':
             builder.plain(child.text(separator='', strip=False))
         elif tag in ('ul', 'ol') and not _has(child, {'table', 'pre', 'article', *HEADINGS}):
-            for item in _children(child):
-                if item.tag == 'li' and _text(item):
-                    builder.prose('- ' + _text(item))
+            list_items = [item for item in _children(child) if item.tag == 'li' and _text(item)]
+            link_count = sum(len(item.css('a[href]')) for item in list_items)
+            total_chars = sum(len(re.sub(r'\s+', '', _text(item))) for item in list_items)
+            link_chars = sum(len(re.sub(r'\s+', '', _text(a))) for item in list_items for a in item.css('a[href]'))
+            is_link_list = link_count >= 2 and total_chars > 0 and link_chars / total_chars >= 0.75
+            for item in list_items:
+                builder.prose('- ' + _text(item), link_only=is_link_list)
+        elif tag == 'nav':
+            builder.flush()
+            _walk(child, builder, context, depth + 1)
+            for item in builder.slices[-1:]:
+                if item['kind'] == 'section' and child.css('a[href]'):
+                    item['link_only'] = True
+            builder.flush()
         else:
             if depth < 200 and _has(child, BLOCK):
                 builder.prose(child.text(deep=False, separator=' ', strip=False))
                 _walk(child, builder, context, depth + 1)
             else:
-                builder.prose(_text(child))
+                text = _text(child)
+                links = child.css('a[href]')
+                total_chars = len(re.sub(r'\s+', '', text))
+                link_chars = sum(len(re.sub(r'\s+', '', _text(a))) for a in links)
+                is_link_only = len(links) >= 2 and total_chars > 0 and link_chars / total_chars >= 0.75
+                builder.prose(text, link_only=is_link_only)
 
 
 def parse_page(text):
@@ -359,3 +404,168 @@ def slice_page(html, query=''):
 
 
 slice_html = slice_page
+
+
+def is_financial_statement(item):
+    sample = (item.get('title') or '') + '\n' + (item.get('content') or '')[:1500]
+    return bool(FINANCIAL_STATEMENT.search(sample))
+
+
+def split_table_content(content):
+    """Split verbatim table slice content into (prefix_lines, header_lines, data_rows)."""
+    lines = [line for line in (content or '').splitlines() if line.strip()]
+    first_table = next((i for i, line in enumerate(lines) if ' | ' in line), None)
+    if first_table is None:
+        return lines, [], []
+    prefix = lines[:first_table]
+    table_lines = lines[first_table:]
+    header_count = 0
+    for line in table_lines[:4]:
+        cells = [c.strip() for c in line.split(' | ')]
+        if any(DATA_CELL.fullmatch(c) or (VALUE.fullmatch(c) and not YEAR.fullmatch(c)) for c in cells if c):
+            break
+        header_count += 1
+    header_count = min(max(1, header_count), max(1, len(table_lines) - 1))
+    return prefix, table_lines[:header_count], table_lines[header_count:]
+
+
+def _encode_ranges(indices):
+    if not indices:
+        return ''
+    nums = sorted(set(indices))
+    ranges = []
+    start = prev = nums[0]
+    for n in nums[1:]:
+        if n == prev + 1:
+            prev = n
+        else:
+            ranges.append(f'{start}-{prev}' if start != prev else str(start))
+            start = prev = n
+    ranges.append(f'{start}-{prev}' if start != prev else str(start))
+    return ','.join(ranges)
+
+
+def parse_projected_slice_id(slice_id):
+    match = re.fullmatch(r'(.+)\.r(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)', slice_id or '')
+    if not match:
+        return slice_id, None
+    indices = []
+    for part in match.group(2).split(','):
+        if '-' in part:
+            lo, hi = map(int, part.split('-', 1))
+            if hi < lo or hi - lo > 500:
+                return slice_id, None
+            indices.extend(range(lo, hi + 1))
+        else:
+            indices.append(int(part))
+    return match.group(1), indices
+
+
+def materialize_table_rows(item, row_indices):
+    prefix, header, data_rows = split_table_content(item.get('content', ''))
+    if not header or not data_rows:
+        return item
+    valid = [i for i in sorted(set(row_indices)) if 0 <= i < len(data_rows)]
+    if not valid:
+        return item
+    content = '\n'.join([*prefix, *header, *(data_rows[i] for i in valid)])
+    encoded = _encode_ranges(valid)
+    projected_id = f"{item['slice_id']}.r{encoded}"
+    if len(projected_id) > 190:
+        return item
+    return {**item, 'slice_id': projected_id, 'content': content, 'tokens': max(1, len(content) // 4)}
+
+
+def project_table_slice(item, query, document_context=''):
+    """For 10+ data-row non-financial tables, return title, header, and matching rows verbatim."""
+    if item.get('kind') != 'table' or is_financial_statement(item):
+        return item
+    prefix, header, data_rows = split_table_content(item.get('content', ''))
+    if len(data_rows) < 10 or not header:
+        return item
+    from rank import slice_document_terms, terms
+    doc_terms = slice_document_terms(query, document_context)
+    header_terms = set(terms(' '.join(header)))
+    generic = {'table', 'value', 'total', 'count', 'number', 'score', 'rate', 'rank', 'list',
+               'per', 'by', 'each', 'all', 'many', 'much', 'what', 'how', 'show', 'give', 'find',
+               'compare', 'versus', 'between', 'row', 'rows', 'column', 'columns', 'country',
+               'countries', 'team', 'teams', 'year', 'years', 'medal', 'medals', 'gold', 'silver', 'bronze'}
+    wanted = set(terms(query))
+    candidates = (wanted - doc_terms - header_terms - generic) or (wanted - header_terms - generic)
+    if not candidates:
+        return item
+    row_term_sets = [set(terms(row)) for row in data_rows]
+    # Ignore terms that appear in most rows (e.g. a shared page label/currency/year).
+    selective = {t for t in candidates if 0 < sum(t in row_terms for row_terms in row_term_sets) / len(data_rows) <= 0.6}
+    if not selective:
+        return item
+    # Keep all rows matching any selective row term (supports multiple names or years).
+    matching = [i for i, row_terms in enumerate(row_term_sets) if row_terms & selective]
+    if not matching or len(matching) >= len(data_rows):
+        return item
+    return materialize_table_rows(item, matching)
+
+
+def find_document_link(html, base_url, query=''):
+    """If an HTML page only lists links to the real document, return the best same-site URL."""
+    from urllib.parse import urljoin, urlparse, urldefrag
+    from rank import terms
+    if not html or not base_url or not HTML_HINT.search(html[:50000]):
+        return None
+    tree = LexborHTMLParser(html)
+    root = tree.css_first('main') or tree.css_first('[role="main"]') or tree.body
+    if root is None:
+        return None
+    # Pages that already hold a real data table are not link-only landing pages.
+    for table in root.css('table'):
+        if not _has(table, {'table'}) and len(list(_rows(table))) >= 3:
+            return None
+    total_text = _squash(root.text(separator=' '))
+    link_nodes = root.css('a[href]')
+    if not link_nodes or not total_text:
+        return None
+    link_text_len = sum(len(_squash(a.text())) for a in link_nodes)
+    prose_len = max(0, len(total_text) - link_text_len)
+    link_ratio = link_text_len / max(1, len(total_text))
+    if prose_len >= 600 and link_ratio < 0.5:
+        return None
+    base_parsed = urlparse(base_url)
+    base_host = (base_parsed.hostname or '').lower().removeprefix('www.')
+    base_norm = urldefrag(base_url)[0].rstrip('/')
+    wanted = set(terms(query))
+    query_years = set(YEAR.findall(query))
+    query_versions = set(re.findall(r'(?<![\d.])\d+\.\d+(?:\.\d+)?(?![\d.])', query))
+    best_url, best_score = None, 0.0
+    for node in link_nodes:
+        raw_href = (node.attributes.get('href') or '').strip()
+        if not raw_href or raw_href.startswith(('#', 'javascript:', 'mailto:', 'tel:')):
+            continue
+        resolved = urldefrag(urljoin(base_url, raw_href))[0]
+        parsed = urlparse(resolved)
+        if parsed.scheme.lower() not in ('http', 'https'):
+            continue
+        host = (parsed.hostname or '').lower().removeprefix('www.')
+        if host != base_host:
+            continue
+        if resolved.rstrip('/') == base_norm:
+            continue
+        lower_path = parsed.path.lower()
+        if any(lower_path.endswith(ext) for ext in SKIP_LINK_EXTENSIONS):
+            continue
+        label = _squash(node.text())
+        if not label or label.lower() in NAV_LINK_TEXT:
+            continue
+        combined = f'{label} {resolved}'
+        score = 0.0
+        if wanted:
+            link_terms = set(terms(re.sub(r'[^A-Za-z0-9.]+', ' ', combined)))
+            score += 4.0 * len(wanted & link_terms) / len(wanted)
+        if DOC_LINK_HINT.search(combined):
+            score += 2.0
+        if query_years and (query_years & set(YEAR.findall(combined))):
+            score += 2.0
+        if query_versions and any(v in combined for v in query_versions):
+            score += 2.0
+        if score > best_score:
+            best_score, best_url = score, resolved
+    return best_url if best_score > 0 else None

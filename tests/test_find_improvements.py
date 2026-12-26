@@ -316,7 +316,7 @@ def test_find_fetches_and_keeps_both_canonical_sources_in_top_three_on_timeout(m
         return {'status': 200, 'url': url, 'text': text, 'content': text.encode(), 'content_type': 'text/html', 'warnings': []}
     real_wait_for = asyncio.wait_for
     async def short_wait_for(coro, timeout):
-        if timeout != 7.5:
+        if timeout != 14:
             return await real_wait_for(coro, timeout=timeout)
         task = asyncio.create_task(coro)
         wait_started = asyncio.create_task(started_event.wait())
@@ -574,3 +574,293 @@ def test_role_test_site_passage_reaches_model_without_truncation(monkeypatch):
            {'slice_id':'two','content':'second passage','_rerank_only':True}]
     rerank_module.rerank('query for a role',items)
     assert captured[0] == long_passage
+
+
+def test_order_candidates_prioritizes_exact_id_source_type_and_preserves_canonical():
+    candidates = [
+        {'url': 'https://blog.example/random', 'title': 'General notes', 'snippet': 'misc commentary'},
+        {'url': 'https://docs.python.org/3/whatsnew/3.12.html', 'title': 'Python 3.12 release notes', 'snippet': 'PEP 695 syntax'},
+        {'url': 'https://datatracker.ietf.org/doc/html/rfc24680', 'title': 'RFC 24680', 'canonical_priority': 1},
+        {'url': 'https://www.rfc-editor.org/rfc/rfc24680.html', 'title': 'RFC 24680', 'canonical_priority': 0},
+        {'url': 'https://docs.python.org/3/whatsnew/3.10.html', 'title': 'Python 3.10 release notes', 'snippet': 'older release'},
+    ]
+    ordered = rank.order_candidates(candidates, 'RFC 24680 Python 3.12 PEP 695')
+    assert [c['url'] for c in ordered[:2]] == [
+        'https://www.rfc-editor.org/rfc/rfc24680.html',
+        'https://datatracker.ietf.org/doc/html/rfc24680',
+    ]
+    assert ordered[2]['url'] == 'https://docs.python.org/3/whatsnew/3.12.html'
+    assert ordered[-1]['url'] == 'https://blog.example/random'
+
+
+def test_find_waits_for_top_eight_instead_of_stopping_at_three(monkeypatch):
+    monkeypatch.setattr(server, 'FIXTURE_MODE', False)
+    monkeypatch.delenv('TAVILY_API_KEY', raising=False)
+    candidates = [
+        {'url': f'https://top{i}.test/doc', 'title': f'Top target {i}', 'snippet': 'target evidence'}
+        for i in range(9)
+    ]
+    fetched = []
+    async def fake_search(*args): return candidates
+    async def fake_fetch(url, *args, **kwargs):
+        fetched.append(url)
+        delay = 0.01 if any(url.startswith(f'https://top{i}.test') for i in range(3)) else 0.15
+        await asyncio.sleep(delay)
+        text = f'<h2>Target evidence</h2><p>Loaded {url}</p>'
+        return {'status': 200, 'url': url, 'text': text, 'content': text.encode(), 'content_type': 'text/html', 'warnings': []}
+    async def no_rerank(url, query, items, timeout): return items
+    monkeypatch.setattr(server, 'search', fake_search)
+    monkeypatch.setattr(server, 'fetch', fake_fetch)
+    monkeypatch.setattr(server, 'rerank_cached', no_rerank)
+    result = asyncio.run(server.find(server.FindRequest(contract='agent-search/1', query='target evidence', role=None, freshness=None)))
+    assert len(fetched) == 8
+    assert all(f'https://top{i}.test/doc' in fetched for i in range(8))
+    assert 'https://top8.test/doc' not in fetched
+    assert len(result['results']) == 9
+
+
+def test_strong_unloaded_match_beats_weak_loaded_page():
+    pages = [
+        {
+            'url': 'https://random.test/news',
+            'title': 'Weekly links',
+            'text': 'A short mention of widget among unrelated topics.',
+            'usable': True,
+        },
+        {
+            'url': 'https://docs.widget.test/2.4/quotas',
+            'title': 'Widget 2.4 Runtime Quotas',
+            'snippet': 'Widget 2.4 runtime quotas and limits reference.',
+            'text': '',
+            'usable': False,
+        },
+    ]
+    ranked = rank.rank_pages(pages, 'Widget 2.4 runtime quotas')
+    assert ranked[0]['url'] == 'https://docs.widget.test/2.4/quotas'
+
+
+def test_version_year_and_filing_type_prefer_exact_matches():
+    version_pages = [
+        {'url': 'https://project.test/docs/3.10/api', 'title': 'Project 3.10 API', 'text': 'API guide for Project 3.10'},
+        {'url': 'https://project.test/docs/3.12/api', 'title': 'Project 3.12 API', 'text': 'API guide for Project 3.12'},
+    ]
+    assert rank.rank_pages(version_pages, 'Project 3.12 API')[0]['url'].endswith('/3.12/api')
+
+    year_pages = [
+        {'url': 'https://issuer.test/report-2023', 'title': 'Acme 2023 Annual Report', 'text': 'Summary for 2023'},
+        {'url': 'https://issuer.test/report-2025', 'title': 'Acme 2025 Annual Report', 'text': 'Summary for 2025'},
+    ]
+    assert rank.rank_pages(year_pages, 'Acme 2025 report')[0]['url'].endswith('/report-2025')
+
+    filing_pages = [
+        {'url': 'https://issuer.test/filings/2025-10q', 'title': 'Acme 2025 Form 10-Q', 'text': 'Quarterly filing Form 10-Q'},
+        {'url': 'https://issuer.test/filings/2025-10k', 'title': 'Acme 2025 Form 10-K', 'text': 'Annual filing Form 10-K'},
+    ]
+    assert rank.rank_pages(filing_pages, 'Acme 2025 Form 10-K')[0]['url'].endswith('/2025-10k')
+
+
+def test_wikipedia_filters_generic_pages_and_times_out_without_emptying_results(monkeypatch):
+    monkeypatch.setattr(search, '_get', lambda key: None)
+    monkeypatch.setattr(search, '_put', lambda key, items: None)
+    monkeypatch.setattr(search, 'WIKI_TIMEOUT', 0.05)
+    monkeypatch.setenv('TAVILY_API_KEY', 'invented-test-key')
+
+    class GenericWikiClient(FakeDiscoveryClient):
+        async def get(self, url, params, timeout, headers=None):
+            return FakeResponse({'query': {'search': [
+                {'title': 'March', 'snippet': 'month'},
+                {'title': 'France', 'snippet': 'country'},
+                {'title': '2024', 'snippet': 'year'},
+                {'title': 'Example (disambiguation)', 'snippet': 'list'},
+                {'title': 'Invented Museum Award', 'snippet': 'specific topic'},
+            ]}})
+
+    filtered = asyncio.run(search.wikipedia_search('Olympic medal museum award', GenericWikiClient(), limit=5))
+    assert [item['title'] for item in filtered] == ['Invented Museum Award']
+
+    class SlowWikiClient(FakeDiscoveryClient):
+        async def get(self, url, params, timeout, headers=None):
+            await asyncio.sleep(5)
+            return FakeResponse({'query': {'search': [{'title': 'Slow Page', 'snippet': 'late'}]}})
+
+    start = time.monotonic()
+    items = asyncio.run(search.search('Olympic medal museum award', client=SlowWikiClient()))
+    assert time.monotonic() - start < 1.0
+    assert any(item['url'] == 'https://ordinary.test/item' for item in items)
+
+
+def test_find_removes_duplicate_urls_from_final_results(monkeypatch):
+    monkeypatch.setattr(server, 'FIXTURE_MODE', False)
+    monkeypatch.delenv('TAVILY_API_KEY', raising=False)
+    candidates = [
+        {'url': 'https://dup.test/page', 'title': 'Dup one', 'snippet': 'target'},
+        {'url': 'https://dup.test/page/', 'title': 'Dup slash', 'snippet': 'target'},
+        {'url': 'https://www.dup.test/page#section', 'title': 'Dup www', 'snippet': 'target'},
+        {'url': 'https://alias.test/old', 'title': 'Alias canonical', 'snippet': 'target'},
+        {'url': 'https://unique.test/page', 'title': 'Unique', 'snippet': 'target'},
+    ]
+    async def fake_search(*args): return candidates
+    async def fake_fetch(url, *args, **kwargs):
+        if 'alias.test' in url:
+            html = '<html><head><link rel="canonical" href="https://dup.test/page"></head><body><h1>Alias</h1><p>Unique alias content about target.</p></body></html>'
+        else:
+            html = f'<h1>{url}</h1><p>Distinct text for {url} target.</p>'
+        return {'status': 200, 'url': url, 'text': html, 'content': html.encode(), 'content_type': 'text/html', 'warnings': []}
+    async def no_rerank(url, query, items, timeout): return items
+    monkeypatch.setattr(server, 'search', fake_search)
+    monkeypatch.setattr(server, 'fetch', fake_fetch)
+    monkeypatch.setattr(server, 'rerank_cached', no_rerank)
+    result = asyncio.run(server.find(server.FindRequest(contract='agent-search/1', query='target', role=None, freshness=None)))
+    urls = [item.url for item in result['results']]
+    keys = [server._result_url_key(u) for u in urls]
+    assert len(keys) == len(set(keys))
+    assert 'https://unique.test/page' in urls
+
+
+def test_official_beats_aggregators_and_ai_encyclopedias_but_irrelevant_official_loses():
+    pages = [
+        {'url': 'https://everipedia.org/wiki/Sample_Spec', 'title': 'Sample Spec', 'text': 'sample spec protocol limits'},
+        {'url': 'https://docslib.org/doc/sample-spec', 'title': 'Sample Spec', 'text': 'sample spec protocol limits'},
+        {'url': 'https://agency.gov/sample-spec', 'title': 'Sample Spec', 'text': 'sample spec protocol limits'},
+        {'url': 'https://agency.gov/unrelated-press', 'title': 'Press notice', 'text': 'totally unrelated update'},
+    ]
+    ranked = rank.rank_pages(pages, 'sample spec protocol limits')
+    assert ranked[0]['url'] == 'https://agency.gov/sample-spec'
+    assert ranked[-1]['url'] == 'https://agency.gov/unrelated-press'
+    assert rank.domain_trust('https://everipedia.org/wiki/Sample_Spec') == 0.3
+    assert rank.domain_trust('https://docslib.org/doc/sample-spec') == 0.3
+
+
+def test_named_org_missing_from_candidates_triggers_one_domain_limited_search(monkeypatch):
+    calls = []
+    async def fake_tavily(query, domains=None, client=None, include_answer=False):
+        calls.append((query, domains))
+        if domains and 'w3.org' in domains:
+            return [{'url': 'https://www.w3.org/TR/example-spec/', 'title': 'W3C Example Spec'}]
+        return [{'url': 'https://ordinary.test/article', 'title': 'Blog summary'}]
+    monkeypatch.setattr(search, 'tavily', fake_tavily)
+    items = asyncio.run(search.search('W3C accessibility guidelines'))
+    assert any(domains and 'w3.org' in domains for _, domains in calls)
+    assert any('w3.org' in item['url'] for item in items)
+
+
+def test_ambiguous_language_query_prefers_language_over_video_game():
+    pages = [
+        {'url': 'https://steampowered.com/app/123/alpha', 'title': 'Alpha (video game)', 'text': 'Alpha video game release notes'},
+        {'url': 'https://alpha-lang.org/docs/releases', 'title': 'Alpha programming language releases', 'text': 'Alpha programming language release history'},
+    ]
+    ranked = rank.rank_pages(pages, 'Alpha programming language release')
+    assert ranked[0]['url'] == 'https://alpha-lang.org/docs/releases'
+    assert 'go.dev' not in search._vendor_domains('Let us go on a road trip')
+    assert 'go.dev' in search._vendor_domains('Go programming language runtime')
+
+
+def test_aggregate_document_title_and_year_beat_single_part_page():
+    medal_pages = [
+        {'url': 'https://facts.test/swimming-2026', 'title': 'Swimming at the 2026 Winter Games', 'text': '2026 Winter Games swimming medal table results'},
+        {'url': 'https://facts.test/medals-2026', 'title': '2026 Winter Games medal table', 'text': '2026 Winter Games medal table results'},
+    ]
+    assert rank.rank_pages(medal_pages, '2026 Winter Games medal table')[0]['url'].endswith('/medals-2026')
+    sheet_pages = [
+        {'url': 'https://issuer.test/note-7', 'title': 'Note 7 inventories 2025', 'text': 'Acme 2025 balance sheet note'},
+        {'url': 'https://issuer.test/balance-sheet', 'title': 'Acme 2025 Consolidated Balance Sheet', 'text': 'Acme 2025 balance sheet'},
+    ]
+    assert rank.rank_pages(sheet_pages, 'Acme 2025 balance sheet')[0]['url'].endswith('/balance-sheet')
+
+
+def test_docs_beat_code_samples_unless_requested_and_lang_tracking_urls_dedupe():
+    pages = [
+        {'url': 'https://widget.test/examples/hello', 'title': 'Widget sample code', 'text': 'Widget API usage'},
+        {'url': 'https://widget.test/docs/api', 'title': 'Widget API reference', 'text': 'Widget API usage'},
+    ]
+    assert rank.rank_pages(pages, 'Widget API usage')[0]['url'].endswith('/docs/api')
+    assert rank.rank_pages(pages, 'Widget API code sample')[0]['url'].endswith('/examples/hello')
+
+    deduped = search.select_candidates([
+        {'url': 'https://docs.widget.test/fr/guide?utm_source=news&fbclid=abc', 'title': 'Guide FR'},
+        {'url': 'https://docs.widget.test/en/guide?gclid=xyz', 'title': 'Guide EN'},
+        {'url': 'https://en.wikipedia.org/wiki/Sample_Topic', 'title': 'Sample EN'},
+        {'url': 'https://de.wikipedia.org/wiki/Sample_Topic?utm_medium=email', 'title': 'Sample DE'},
+    ])
+    assert [item['url'] for item in deduped] == [
+        'https://docs.widget.test/en/guide',
+        'https://en.wikipedia.org/wiki/Sample_Topic',
+    ]
+
+
+def test_find_fuses_rank_score_with_minilm_so_trusted_relevant_page_beats_copy(monkeypatch):
+    monkeypatch.setattr(server, 'FIXTURE_MODE', False)
+    monkeypatch.delenv('TAVILY_API_KEY', raising=False)
+    server.cache.clear()
+    official = 'https://agency.gov/filings/acme-2025-10k'
+    copy = 'https://mirror-docs.test/acme-2025-10k.pdf'
+    candidates = [
+        {'url': copy, 'title': 'Acme 2025 Form 10-K', 'snippet': 'Acme 2025 Form 10-K balance sheet inventories'},
+        {'url': official, 'title': 'Acme 2025 Form 10-K', 'snippet': 'Acme 2025 Form 10-K balance sheet inventories'},
+    ]
+    async def fake_search(*args): return candidates
+    async def fake_fetch(url, *args, **kwargs):
+        text = '<h1>Acme 2025 Form 10-K</h1><p>Acme 2025 Form 10-K consolidated balance sheet inventories.</p>'
+        return {'status': 200, 'url': url, 'text': text, 'content': text.encode(), 'content_type': 'text/html', 'warnings': []}
+    # Return exact scores mapped by ranked order (official is ranked[0], copy is ranked[1]).
+    class ExactDisagreeingModel:
+        def rerank(self, query, contents):
+            return [4.9, 6.8]
+    monkeypatch.setattr(server, 'search', fake_search)
+    monkeypatch.setattr(server, 'fetch', fake_fetch)
+    monkeypatch.setattr(rerank_module, 'load', lambda: ExactDisagreeingModel())
+    result = asyncio.run(server.find(server.FindRequest(contract='agent-search/1', query='Acme 2025 Form 10-K balance sheet inventories', role=None, freshness=None)))
+    assert result['results'][0].url == official
+
+
+def test_find_irrelevant_official_page_loses_to_relevant_ordinary_page(monkeypatch):
+    monkeypatch.setattr(server, 'FIXTURE_MODE', False)
+    monkeypatch.delenv('TAVILY_API_KEY', raising=False)
+    server.cache.clear()
+    irrelevant_gov = 'https://agency.gov/notices/parking-hours'
+    relevant_ordinary = 'https://helpful.test/solar-inverter-guide'
+    candidates = [
+        {'url': irrelevant_gov, 'title': 'Office parking hours', 'snippet': 'Building garage closes at six.'},
+        {'url': relevant_ordinary, 'title': 'Solar inverter thermal limits', 'snippet': 'Thermal limits and derating curves for solar inverters.'},
+    ]
+    async def fake_search(*args): return candidates
+    async def fake_fetch(url, *args, **kwargs):
+        if url == irrelevant_gov:
+            text = '<h1>Office parking hours</h1><p>Garage access requires a permit.</p>'
+        else:
+            text = '<h1>Solar inverter thermal limits</h1><p>Thermal limits and derating curves for solar inverters.</p>'
+        return {'status': 200, 'url': url, 'text': text, 'content': text.encode(), 'content_type': 'text/html', 'warnings': []}
+    class Model:
+        def rerank(self, query, contents):
+            return [6.2 if 'thermal' in c.lower() else -4.5 for c in contents]
+    monkeypatch.setattr(server, 'search', fake_search)
+    monkeypatch.setattr(server, 'fetch', fake_fetch)
+    monkeypatch.setattr(rerank_module, 'load', lambda: Model())
+    result = asyncio.run(server.find(server.FindRequest(contract='agent-search/1', query='solar inverter thermal limits', role=None, freshness=None)))
+    assert result['results'][0].url == relevant_ordinary
+
+
+def test_official_project_blog_trust_and_explicit_source_topic_gate():
+    query = 'newest Cobalt stable release official Cobalt blog'
+    assert rank.domain_trust('https://blog.cobalt-lang.org/2025/02/cobalt-2', query) == 0.9
+    assert rank.domain_trust('https://blog.randomperson.test/cobalt', query) == 0.3
+    pages = [
+        {'url': 'https://blog.cobalt-lang.org/careers', 'title': 'Careers at Cobalt', 'text': 'Join our engineering team.'},
+        {'url': 'https://thirdparty.test/cobalt-news', 'title': 'Cobalt stable release 2025', 'text': 'Cobalt stable release notes for 2025.'},
+        {'url': 'https://blog.cobalt-lang.org/2025/02/cobalt-2', 'title': 'Announcing Cobalt 2.0', 'text': 'Newest Cobalt stable release published on the official Cobalt blog.'},
+    ]
+    ranked = rank.rank_pages(pages, query)
+    assert ranked[0]['url'] == 'https://blog.cobalt-lang.org/2025/02/cobalt-2'
+    assert ranked[-1]['url'] == 'https://blog.cobalt-lang.org/careers'
+
+
+def test_no_full_coverage_penalty_and_filing_body_statement_not_penalized():
+    assert rank._aggregate_doc_adjustment('Acme 2025 balance sheet', 'Acme 2025 Form 10-K', False, 'Consolidated Balance Sheets ...') == 0.0
+    assert rank._aggregate_doc_adjustment('Acme 2025 balance sheet', 'Note 7 goodwill', False, 'Goodwill footnote only.') == -3.0
+    pages = [
+        {'url': 'https://project.test/v2', 'title': 'Protocol 2.0', 'text': 'Protocol notes.'},
+        {'url': 'https://project.test/full', 'title': 'Protocol 2.0 guide', 'text': 'Protocol notes with extra details.'},
+    ]
+    ranked = rank.rank_pages(pages, 'alpha beta gamma delta protocol')
+    # Without the -2.0 full-coverage penalty, score = 4*(1/5) + 3*(1/5) + 3*0.5 = 2.90.
+    assert min(p['rank_score'] for p in ranked) > 2.5

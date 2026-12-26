@@ -6,7 +6,7 @@ import re
 import time
 from itertools import zip_longest
 from pathlib import Path
-from urllib.parse import parse_qs, quote, unquote, urldefrag, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, parse_qsl, quote, unquote, urldefrag, urlencode, urljoin, urlparse, urlunparse
 
 import httpx
 from selectolax.lexbor import LexborHTMLParser
@@ -23,9 +23,68 @@ VENDOR_DOMAINS = {
     'sqlite': ['sqlite.org'], 'django': ['djangoproject.com', 'docs.djangoproject.com'],
     'postgresql': ['postgresql.org'], 'postgres': ['postgresql.org'],
 }
+ORG_DOMAINS = {
+    'ietf': ['ietf.org', 'datatracker.ietf.org'], 'iana': ['iana.org'], 'rfc-editor': ['rfc-editor.org'],
+    'w3c': ['w3.org'], 'unicode': ['unicode.org'], 'nist': ['nist.gov'], 'fda': ['fda.gov'],
+    'cdc': ['cdc.gov'], 'epa': ['epa.gov'], 'irs': ['irs.gov'], 'nasa': ['nasa.gov'],
+    'noaa': ['noaa.gov'], 'world health organization': ['who.int'], 'imf': ['imf.org'],
+    'world bank': ['worldbank.org'], 'oecd': ['oecd.org'], 'eurostat': ['ec.europa.eu'],
+    'nobel prize': ['nobelprize.org'], 'fifa': ['fifa.com'], 'ieee': ['ieee.org'],
+    'kubernetes': ['kubernetes.io'], 'mozilla': ['mozilla.org', 'developer.mozilla.org'],
+    'mdn': ['developer.mozilla.org'], 'apache': ['apache.org'], 'gnu': ['gnu.org'],
+    'typescript': ['typescriptlang.org'], 'nodejs': ['nodejs.org'], 'node.js': ['nodejs.org'],
+    'rust-lang': ['rust-lang.org'], 'python software foundation': ['python.org'],
+    'python': ['python.org', 'docs.python.org'],
+}
+TRACKING_PARAMS = frozenset({
+    'fbclid', 'gclid', 'gbraid', 'wbraid', 'dclid', 'msclkid', 'yclid', 'mc_cid', 'mc_eid',
+    'ref', 'ref_src', 'ref_url', 'si', 'spm', 'ved', 'ei', 'mkt_tok', '_hsenc', '_hsmi',
+    'igshid', 'twclid', 'srsltid', 'pk_campaign', 'pk_kwd', 'pk_source',
+})
+LANG_QUERY_PARAMS = frozenset({'lang', 'hl', 'locale'})
+KNOWN_LANG_CODES = frozenset({
+    'en', 'fr', 'de', 'es', 'it', 'pt', 'nl', 'pl', 'sv', 'no', 'da', 'fi', 'ru', 'zh',
+    'ja', 'ko', 'ar', 'hi', 'tr', 'el', 'he', 'cs', 'hu', 'ro', 'ca', 'uk', 'vi', 'th', 'id',
+    'en-us', 'en-gb', 'fr-fr', 'fr-ca', 'de-de', 'es-es', 'es-mx', 'pt-br', 'pt-pt',
+    'zh-cn', 'zh-tw', 'zh-hans', 'zh-hant',
+})
+EXPLICIT_DOMAIN_RE = re.compile(r'\b([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:gov|edu|org|mil|int|io|dev|net|com|uk|ca|eu))\b', re.I)
 FACT_QUERY = re.compile(r'olympic|world cup|medal|tournament|census|landmark|biograph|\bpeople\b|\bperson\b|nobel|award|namesake|birth year|\bborn\b|founded|opened|bridge|tower|museum|telescope|observatory|river|pyramid|statue', re.I)
 INDIRECT_QUERY = re.compile(r'namesake|laureate|birth year|named after|\bwho (?:was|is|designed|founded|built)|architect who', re.I)
 WIKIPEDIA_USER_AGENT = 'AltF4AgentSearch/1.0 (https://github.com/pythonperfec/HTF2.0-Hackathon/issues)'
+WIKI_TIMEOUT = 2.0
+GENERIC_WIKI_TITLES = frozenset({
+    'january', 'february', 'march', 'april', 'may', 'june', 'july', 'august',
+    'september', 'october', 'november', 'december',
+    'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday',
+    'earth', 'world', 'europe', 'asia', 'africa', 'north america', 'south america',
+    'oceania', 'antarctica', 'united states', 'united kingdom', 'france', 'germany',
+    'china', 'japan', 'india', 'russia', 'canada', 'australia', 'brazil', 'italy',
+    'spain', 'mexico', 'south korea', 'north korea', 'sweden', 'denmark', 'norway',
+    'netherlands', 'switzerland', 'poland', 'greece', 'egypt', 'israel', 'turkey',
+    'argentina', 'chile', 'colombia', 'indonesia', 'thailand', 'vietnam', 'philippines',
+    'pakistan', 'bangladesh', 'nigeria', 'south africa', 'kenya', 'ukraine', 'portugal',
+    'belgium', 'austria', 'finland', 'ireland', 'new zealand', 'singapore', 'malaysia',
+    'iran', 'iraq', 'saudi arabia', 'czech republic', 'czechia', 'hungary', 'romania',
+    'england', 'scotland', 'wales', 'georgia',
+})
+
+
+def is_generic_wiki_title(title, query=''):
+    raw = (title or '').strip()
+    if not raw:
+        return True
+    if raw.lower().endswith('(disambiguation)'):
+        return True
+    base = re.sub(r'\s*\([^)]*\)\s*$', '', raw).strip().lower()
+    normalized_query = re.sub(r'[^a-z0-9 ]+', ' ', (query or '').lower()).strip()
+    if base == normalized_query:
+        return False
+    if base in GENERIC_WIKI_TITLES:
+        return True
+    if re.fullmatch(r'\d{1,4}s?', base) or re.fullmatch(r'\d+(?:st|nd|rd|th) century', base):
+        return True
+    return False
 JUNK_EXTENSIONS = {'.xlsx', '.xls', '.docx', '.pptx', '.odt', '.ods', '.odp', '.zip', '.7z', '.rar', '.tar', '.gz',
                    '.bin', '.exe', '.dll', '.dmg', '.iso', '.apk', '.png', '.jpg', '.jpeg', '.gif', '.webp',
                    '.tif', '.tiff', '.heic', '.mp4', '.mov', '.avi', '.mp3', '.wav', '.m4a'}
@@ -80,11 +139,64 @@ def plan(query, role=None):
 
 def _vendor_domains(query):
     lowered = query.lower()
+    tech_query = bool(re.search(r'\b(?:programming|language|runtime|compiler|docs|documentation|api|sdk|version|release|lts|library|package|module|memory|concurrency|syntax|stdlib|database|sql|framework)\b', lowered))
     found = []
     for name, domains in VENDOR_DOMAINS.items():
+        if name == 'go' and not tech_query:
+            continue
         if re.search(r'(?<!\w)' + re.escape(name) + r'(?!\w)', lowered):
             found.extend(domains)
     return list(dict.fromkeys(found))
+
+
+def _org_domains(query):
+    lowered = query.lower()
+    found = list(_vendor_domains(query))
+    for name, domains in ORG_DOMAINS.items():
+        if re.search(r'(?<!\w)' + re.escape(name) + r'(?!\w)', lowered):
+            found.extend(domains)
+    for domain in EXPLICIT_DOMAIN_RE.findall(lowered):
+        found.append(domain.removeprefix('www.'))
+    return list(dict.fromkeys(found))
+
+
+def _host_matches_domains(url, domains):
+    host = (urlparse(url).hostname or '').lower().removeprefix('www.')
+    return any(host == d or host.endswith('.' + d) for d in domains)
+
+
+def _strip_tracking_query(query_string):
+    if not query_string:
+        return ''
+    kept = [
+        (k, v) for k, v in parse_qsl(query_string, keep_blank_values=True)
+        if not k.lower().startswith('utm_') and k.lower() not in TRACKING_PARAMS
+    ]
+    return urlencode(kept, doseq=True)
+
+
+def _language_dedupe_key(url):
+    parsed = urlparse(url)
+    host = re.sub(r'^www(?:2|3)?\.', '', (parsed.hostname or '').lower())
+    lang = ''
+    if host.endswith('.wikipedia.org'):
+        sub = host.split('.', 1)[0]
+        if sub in KNOWN_LANG_CODES:
+            lang = sub
+            host = 'wikipedia.org'
+    parts = [part for part in parsed.path.split('/') if part and part.lower() != 'draft']
+    if not lang and parts and parts[0].lower() in KNOWN_LANG_CODES:
+        lang = parts[0].lower()
+        parts = parts[1:]
+    query_pairs = parse_qsl(_strip_tracking_query(parsed.query), keep_blank_values=True)
+    kept_pairs = []
+    for k, v in query_pairs:
+        if k.lower() in LANG_QUERY_PARAMS and v.lower() in KNOWN_LANG_CODES:
+            lang = lang or v.lower()
+        else:
+            kept_pairs.append((k, v))
+    path = '/' + '/'.join(parts) if parts else '/'
+    return lang, (host, path, urlencode(sorted(kept_pairs), doseq=True))
 
 
 def clean_candidate_url(url):
@@ -119,6 +231,9 @@ def clean_candidate_url(url):
             return None
         if path.endswith('/history') or '/history/' in path:
             return None
+    cleaned_query = _strip_tracking_query(parsed.query)
+    if cleaned_query != parsed.query:
+        url = urlunparse((parsed.scheme, parsed.netloc, parsed.path, parsed.params, cleaned_query, ''))
     return url
 
 
@@ -164,19 +279,36 @@ def select_candidates(items):
         if priorities: chosen['canonical_priority']=min(priorities)
         chosen['targeted']=bool(old.get('targeted') or item.get('targeted'))
         grouped[key]=chosen
-    return [grouped[key] for key in order]
+    # Deduplicate alternate-language copies, preferring English when present.
+    lang_grouped={}; lang_order=[]
+    for key in order:
+        item=grouped[key]
+        lang,lang_key=_language_dedupe_key(item['url'])
+        if not lang:
+            lang_grouped[key]=(lang,item); lang_order.append(key); continue
+        if lang_key not in lang_grouped:
+            lang_grouped[lang_key]=(lang,item); lang_order.append(lang_key); continue
+        old_lang,old_item=lang_grouped[lang_key]
+        prefer_new=(lang=='en' or lang.startswith('en-')) and not (old_lang=='en' or old_lang.startswith('en-'))
+        chosen={**old_item,**item} if prefer_new else {**item,**old_item}
+        chosen_lang=lang if prefer_new else old_lang
+        priorities=[value for value in (old_item.get('canonical_priority'),item.get('canonical_priority')) if value is not None]
+        if priorities: chosen['canonical_priority']=min(priorities)
+        chosen['targeted']=bool(old_item.get('targeted') or item.get('targeted'))
+        lang_grouped[lang_key]=(chosen_lang,chosen)
+    return [lang_grouped[key][1] for key in lang_order]
 
 
 async def wikipedia_search(query, client, limit=3):
     response = await client.get('https://en.wikipedia.org/w/api.php', headers={'User-Agent': WIKIPEDIA_USER_AGENT}, params={
         'action': 'query', 'list': 'search', 'srsearch': query, 'format': 'json', 'srlimit': limit,
-    }, timeout=4)
+    }, timeout=WIKI_TIMEOUT)
     response.raise_for_status()
     hits = response.json().get('query', {}).get('search', [])
     items = []
     for hit in hits[:limit]:
         title = hit.get('title') or ''
-        if not title: continue
+        if not title or is_generic_wiki_title(title, query): continue
         items.append({'url': 'https://en.wikipedia.org/wiki/' + quote(title.replace(' ', '_')),
                       'title': title, 'snippet': re.sub('<[^>]+>', ' ', hit.get('snippet', ''))})
     return items
@@ -280,18 +412,49 @@ async def search(query, role=None, source=None, client=None):
         extra_jobs.append(asyncio.create_task(wikipedia_search(query, client, 3)))
     raw_groups = await asyncio.gather(*jobs, return_exceptions=True)
     groups = [g if isinstance(g, list) else [] for g in raw_groups]
+    if not source:
+        expected_domains = _org_domains(query)
+        if expected_domains:
+            present = any(
+                item.get('url') and _host_matches_domains(item['url'], expected_domains)
+                for group in groups for item in group
+            )
+            if not present:
+                extra = await tavily(query, expected_domains, client)
+                if isinstance(extra, list) and extra:
+                    groups.append([{**item, 'targeted': True} for item in extra])
     if extra_jobs:
-        wiki_groups = await asyncio.gather(*extra_jobs, return_exceptions=True)
-        groups.extend(g if isinstance(g, list) else [] for g in wiki_groups)
+        done, pending = await asyncio.wait(extra_jobs, timeout=WIKI_TIMEOUT)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        for task in done:
+            try:
+                result = task.result()
+                if isinstance(result, list):
+                    groups.append(result)
+            except Exception:
+                pass
     answer = ''
     if indirect and not source:
         answer = next((item.get('_answer', '') for group in groups for item in group if item.get('_answer')), '')
         names = _answer_names(answer, query)
         if client and names:
-            name_groups = await asyncio.gather(*(wikipedia_search(name, client, 1) for name in names), return_exceptions=True)
-            for name, group in zip(names, name_groups):
-                if isinstance(group, list):
-                    groups.append([{**item, 'second_hop_name': name} for item in group])
+            name_tasks = {asyncio.create_task(wikipedia_search(name, client, 1)): name for name in names}
+            done, pending = await asyncio.wait(name_tasks, timeout=WIKI_TIMEOUT)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            for task, name in name_tasks.items():
+                if task in done:
+                    try:
+                        group = task.result()
+                        if isinstance(group, list):
+                            groups.append([{**item, 'second_hop_name': name} for item in group])
+                    except Exception:
+                        pass
     if len(groups) > 1:
         groups[1] = [{**item, 'targeted': True} for item in groups[1]]
     rfc = re.search(r'\brfc\s?(\d{1,6})\b', query, re.I)
