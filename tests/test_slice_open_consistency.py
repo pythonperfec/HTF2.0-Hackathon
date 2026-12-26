@@ -237,3 +237,129 @@ def test_link_only_index_page_follows_best_same_site_link_once(monkeypatch):
     first=inspected.json()['outline'][0]
     opened=client.post('/open',json={'contract':'agent-search/1','url':index_url,'slice_id':first['slice_id']})
     assert opened.status_code==200 and 'Exact evidence paragraph' in opened.json()['content']
+
+
+def test_inspect_score_fusion_keeps_table_with_matching_row_and_column_above_intro_and_caption(monkeypatch):
+    import rerank as rerank_module
+    server.cache.clear(); monkeypatch.setattr(server,'FIXTURE_MODE',False)
+    intro=' '.join(['The 2026 Winter Games hosted athletes in Harbor City with many events and ceremonies.']*16)
+    caption='Map of the world showing the medal achievements of each country during the 2026 Winter Games. ' * 14
+    countries=['Aldora','Borelia','Caledra','Dornia','Elaria','Faldor','Gavria','Hestia','Ivaria','Jolara','Kalira','Lunaria']
+    rows=''.join(f'<tr><td>{name}</td><td>{i+1}</td><td>{i*2}</td></tr>' for i,name in enumerate(countries))
+    html=(f'<main><h1>2026 Winter Games medal table</h1><p>{intro}</p>'
+          f'<p>{caption}</p>'
+          f'<table><caption>Overall Medal Table</caption><thead><tr><th>Country</th><th>Gold</th><th>Total</th></tr></thead><tbody>{rows}</tbody></table></main>')
+    async def fake_fetch(url,*args,**kwargs):
+        return {'status':200,'url':url,'text':html,'content':html.encode(),'content_type':'text/html','warnings':[]}
+    class ProsePreferringModel:
+        def rerank(self, query, contents):
+            # MiniLM strongly prefers fluent prose over the pipe-delimited table.
+            return [7.0 if ' | ' not in c else 5.0 for c in contents]
+    monkeypatch.setattr(server,'fetch',fake_fetch)
+    monkeypatch.setattr(rerank_module,'load',lambda:ProsePreferringModel())
+    url='https://games.test/2026-medals'
+    inspected=client.post('/inspect',json={'contract':'agent-search/1','url':url,'query':'2026 Winter Games medal table Borelia gold'})
+    outline=inspected.json()['outline']
+    assert outline[0]['kind']=='table'
+    opened=client.post('/open',json={'contract':'agent-search/1','url':url,'slice_id':outline[0]['slice_id']})
+    assert opened.status_code==200 and 'Borelia | 2 | 2' in opened.json()['content']
+
+
+def test_inspect_court_holding_beats_long_judge_list_and_commentary_header(monkeypatch):
+    import rerank as rerank_module
+    server.cache.clear(); monkeypatch.setattr(server,'FIXTURE_MODE',False)
+    judge_list=('Recused - Justice Alpha (Author) - Justice Beta. ' + 'Docket notes and appearances for counsel. ' * 45)
+    holding=('Opinion of the Court. The court held that notice is required before revoking a ferry license under due process. ' * 6)
+    html=f'<main><h1>Alpha v. Harbor State</h1><h2>Case Header</h2><p>{judge_list}</p><h2>Opinion</h2><p>{holding}</p></main>'
+    async def fake_fetch(url,*args,**kwargs):
+        return {'status':200,'url':url,'text':html,'content':html.encode(),'content_type':'text/html','warnings':[]}
+    class JudgeHeaderModel:
+        def rerank(self, query, contents):
+            return [6.5 if 'Recused' in c else 5.5 for c in contents]
+    monkeypatch.setattr(server,'fetch',fake_fetch)
+    monkeypatch.setattr(rerank_module,'load',lambda:JudgeHeaderModel())
+    response=client.post('/inspect',json={'contract':'agent-search/1','url':'https://court.test/alpha','query':'Alpha v. Harbor State 412 U.S. 123 majority opinion due process'})
+    outline=response.json()['outline']
+    assert outline[0]['title'].startswith('Opinion')
+
+
+def test_inspect_release_slice_handles_slash_dates_in_compact_json(monkeypatch):
+    server.cache.clear(); monkeypatch.setattr(server,'FIXTURE_MODE',False)
+    early='{"releases":[' + ','.join(f'{{"title":"Announcing Cobalt 1.{i}.0","url":"2016/09/{10+i}/Cobalt-1.{i}.0/"}}' for i in range(1,16)) + ']}'
+    latest='{"title":"Announcing Cobalt 2.5.0","url":"2025/02/20/Cobalt-2.5.0/"},{"title":"Announcing Cobalt 2.6.0","url":"2025/05/15/Cobalt-2.6.0/"}'
+    text = early + '\n' + ('padding line ' * 160) + '\n' + latest
+    async def fake_fetch(url,*args,**kwargs):
+        return {'status':200,'url':url,'text':text,'content':text.encode(),'content_type':'text/plain','warnings':[]}
+    monkeypatch.setattr(server,'fetch',fake_fetch)
+    url='https://cobalt.test/releases.json'
+    inspected=client.post('/inspect',json={'contract':'agent-search/1','url':url,'query':'newest Cobalt stable release as of April 1, 2025'})
+    first=inspected.json()['outline'][0]
+    opened=client.post('/open',json={'contract':'agent-search/1','url':url,'slice_id':first['slice_id']})
+    assert opened.status_code==200 and '2025/02/20/Cobalt-2.5.0/' in opened.json()['content']
+
+
+def test_inspect_merges_short_neighbour_slice_and_opens_cold(monkeypatch):
+    import rerank as rerank_module
+    server.cache.clear(); monkeypatch.setattr(server,'FIXTURE_MODE',False)
+    filler=('Background history sentence about unrelated archive records. ' * 40)
+    html=(f'<main><h1>Protocol Manual</h1>'
+          f'<h2>Idempotent Rules</h2><p>A request method is idempotent if repeated calls share the same effect.</p>'
+          f'<h3>Edge Exception</h3><p>Retry safety requires explicit client confirmation.</p>'
+          f'<h2>Background</h2><p>{filler}</p>'
+          f'<h2>Appendix</h2><p>{filler}</p></main>')
+    async def fake_fetch(url,*args,**kwargs):
+        return {'status':200,'url':url,'text':html,'content':html.encode(),'content_type':'text/html','warnings':[]}
+    class NeutralModel:
+        def rerank(self, query, contents): return [1.0] * len(contents)
+    monkeypatch.setattr(server,'fetch',fake_fetch)
+    monkeypatch.setattr(rerank_module,'load',lambda:NeutralModel())
+    url='https://merge.test/manual'
+    inspected=client.post('/inspect',json={'contract':'agent-search/1','url':url,'query':'idempotent retry safety'})
+    first=inspected.json()['outline'][0]
+    assert '.m' in first['slice_id']
+    assert first['tokens'] <= 520
+    # Cold /open after clearing cache must reconstruct verbatim merged slice.
+    server.cache.clear()
+    opened=client.post('/open',json={'contract':'agent-search/1','url':url,'slice_id':first['slice_id']})
+    assert opened.status_code==200
+    assert 'same effect' in opened.json()['content'] and 'explicit client confirmation' in opened.json()['content']
+
+
+def test_small_table_trims_to_matching_rows_drops_intro_prose_and_handles_missing_row(monkeypatch):
+    server.cache.clear(); monkeypatch.setattr(server,'FIXTURE_MODE',False)
+    html=(
+        '<main><h1>2026 Regional Summary</h1>'
+        '<p>This introductory paragraph describes the national total across all provinces in detail for context.</p>'
+        '<table><caption>Regional Totals</caption>'
+        '<thead><tr><th>Region</th><th>Count</th><th>Change</th></tr></thead><tbody>'
+        '<tr><td>North</td><td>100</td><td>+5</td></tr>'
+        '<tr><td>South</td><td>200</td><td>+8</td></tr>'
+        '<tr><td>East</td><td>150</td><td>+3</td></tr>'
+        '<tr><td>West</td><td>175</td><td>+6</td></tr>'
+        '<tr><td>Central</td><td>120</td><td>+2</td></tr>'
+        '<tr><td>Coast</td><td>190</td><td>+9</td></tr>'
+        '</tbody></table></main>'
+    )
+    async def fake_fetch(url,*args,**kwargs):
+        return {'status':200,'url':url,'text':html,'content':html.encode(),'content_type':'text/html','warnings':[]}
+    monkeypatch.setattr(server,'fetch',fake_fetch)
+    monkeypatch.setattr(server,'rerank_slices',lambda q,items:items)
+    url='https://small-table.test/summary'
+    # Two named rows in a 6-row table (below the old 10-row limit) + prose dropped.
+    inspected=client.post('/inspect',json={'contract':'agent-search/1','url':url,'query':'Regional Summary North and Coast change'})
+    tbl=next(s for s in inspected.json()['outline'] if s['kind']=='table')
+    assert '.r' in tbl['slice_id']
+    server.cache.clear()
+    opened=client.post('/open',json={'contract':'agent-search/1','url':url,'slice_id':tbl['slice_id']})
+    assert opened.status_code==200
+    body=opened.json()['content']
+    assert 'Regional Totals' in body and 'Region | Count | Change' in body
+    assert 'North | 100 | +5' in body and 'Coast | 190 | +9' in body
+    assert 'South' not in body and 'East' not in body
+    assert 'describes the national total' not in body
+    # Missing row must keep the full table untouched (never guess a row).
+    missed=client.post('/inspect',json={'contract':'agent-search/1','url':url,'query':'Regional Summary Atlantis change'})
+    tbl_full=next(s for s in missed.json()['outline'] if s['kind']=='table')
+    assert '.r' not in tbl_full['slice_id']
+    opened_full=client.post('/open',json={'contract':'agent-search/1','url':url,'slice_id':tbl_full['slice_id']})
+    assert opened_full.status_code==200 and 'North | 100 | +5' in opened_full.json()['content'] and 'Coast | 190 | +9' in opened_full.json()['content']

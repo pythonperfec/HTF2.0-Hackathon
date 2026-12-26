@@ -186,6 +186,32 @@ def fuse_scores(pages, model_scores, rank_weight=0.55, model_weight=0.45, temper
     return sorted(pages, key=key)
 
 
+def fuse_slice_scores(scored_slices, model_scores, rank_weight=0.55, model_weight=0.45, temperature=2.0):
+    """Combine rank_slices() numeric scores with sigmoid-squashed MiniLM scores."""
+    if not scored_slices or not model_scores:
+        return [item for _, item in scored_slices]
+    real_values = [float(val) for val, item in scored_slices if item.get('slice_id') in model_scores and float(val) > -500]
+    if not real_values:
+        real_values = [float(val) for val, item in scored_slices if item.get('slice_id') in model_scores]
+    if not real_values:
+        return [item for _, item in scored_slices]
+    r_min, r_max = min(real_values), max(real_values)
+    span = max(6.0, r_max - r_min)
+
+    def key(pair):
+        val, item = pair
+        sid = item.get('slice_id')
+        low = is_low_value_slice(item) or is_caption_or_header(item) or float(val) <= -500
+        if sid not in model_scores:
+            return (1 if low else 0, 1, -float(val))
+        norm_rank = (float(val) - r_min) / span
+        logit = max(-30.0, min(30.0, model_scores[sid] / temperature))
+        sig = 1.0 / (1.0 + math.exp(-logit))
+        return (1 if low else 0, 0, -(rank_weight * norm_rank + model_weight * sig))
+
+    return [item for _, item in sorted(scored_slices, key=key)]
+
+
 def rerank(query, slices, limit=15, keyword_weight=0.4, document_context=''):
     """Slices must arrive in keyword order. Blend that order with the model's order."""
     head, tail = list(slices[:limit]), list(slices[limit:])

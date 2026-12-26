@@ -9,8 +9,8 @@ from models import FindReply, FindRequest, InspectReply, InspectRequest, OpenRep
 from search import search
 from fetch import fetch, is_public_url
 from clean import clean_html
-from slice import find_document_link, materialize_table_rows, parse_page, parse_projected_slice_id, project_table_slice
-from rank import is_caption_or_header, is_low_value_slice, order_candidates, rank_pages, rank_slices, release_slice, slice_query, trust_reason
+from slice import find_document_link, materialize_merged_slice, materialize_table_rows, merge_neighbor_slice, parse_merged_slice_id, parse_page, parse_projected_slice_id, project_table_slice
+from rank import is_caption_or_header, is_low_value_slice, order_candidates, rank_pages, rank_slices, release_slice, score_slices, slice_query, trust_reason
 from search import ROLE_TOPICS
 import rerank as local_reranker
 from rerank import SerialReranker
@@ -151,14 +151,49 @@ def _find_page_order(page):
 def _result_url_key(url):
     cleaned=clean_candidate_url(url) or url
     lang,lang_key=_language_dedupe_key(cleaned)
-    if lang:
-        host,path,query=lang_key
-        return host,path.rstrip('/') or '/',query
-    parts=urlsplit(cleaned)
-    host=(parts.hostname or '').lower().removeprefix('www.')
-    port=f':{parts.port}' if parts.port and parts.port not in (80,443) else ''
-    path=parts.path.rstrip('/') or '/'
-    return host+port,path,parts.query
+    host,path,query=lang_key
+    # Collapse version path segments (e.g. /3/, /3.14/, /dev/, /6.1/) for near-duplicate top-3 dedup.
+    parts=[p for p in path.split('/') if p]
+    norm_parts=[p for p in parts if not re.fullmatch(r'v?\d+\.\d+(?:\.\d+)*|v\d+|\d{1,2}|dev|latest|stable|current',p.lower())]
+    # Collapse /doc/html/rfcN and /doc/rfcN on datatracker.ietf.org as well as trailing .html/.htm.
+    if host=='datatracker.ietf.org' and len(norm_parts)>=3 and norm_parts[0]=='doc' and norm_parts[1]=='html':
+        norm_parts.pop(1)
+    norm_path='/'+'/'.join(norm_parts) if norm_parts else '/'
+    return host,norm_path.rstrip('/') or '/',query
+
+
+def _query_identifiers(query):
+    """Distinct uppercase/hyphenated/numeric identifiers for multi-part top-3 coverage."""
+    ids=re.findall(r'\b[A-Z]{2,}-\d+\b|\b[A-Z]+\d{2,}\b',query or '')
+    return list(dict.fromkeys(i.lower() for i in ids))
+
+
+def _ensure_multipart_top3(results, ranked, query):
+    """When a query names 2+ distinct IDs, ensure top 3 cover missing IDs without hurting single questions."""
+    ids=_query_identifiers(query)
+    if len(ids)<2 or len(results)<2:
+        return results
+    def covers(page_or_res):
+        text=(page_or_res.get('url','')+' '+page_or_res.get('title','')+' '+page_or_res.get('text','')+' '+page_or_res.get('snippet','')).lower()
+        return {ident for ident in ids if ident in text}
+    ranked_by_url={p['url']:p for p in ranked}
+    covered=set()
+    for r in results[:3]:
+        covered |= covers(ranked_by_url.get(r.url, {'url':r.url,'title':r.title}))
+    missing=[ident for ident in ids if ident not in covered]
+    if not missing:
+        return results
+    picked=list(results)
+    for ident in missing:
+        candidate=next((r for r in picked[3:] if ident in covers(ranked_by_url.get(r.url, {'url':r.url,'title':r.title}))),None)
+        if not candidate: continue
+        # Place into slot 2 or 1 (never replacing slot 0).
+        replace_idx=2 if len(picked)>=3 else 1
+        if picked[replace_idx].url==candidate.url: continue
+        picked.remove(candidate)
+        picked.insert(replace_idx,candidate)
+        covered |= covers(ranked_by_url.get(candidate.url, {'url':candidate.url,'title':candidate.title}))
+    return picked
 
 def _main_heading(slices):
     headings=[]
@@ -291,7 +326,7 @@ async def rerank_cached(url,query,slices,timeout=6):
 
 async def rerank_scores_cached(url,query,slices,timeout=6):
     try:
-        return await rerank_queue.score(url,query,slices,local_reranker.score_items,timeout)
+        return await rerank_queue.score(url,query,slices,lambda q,items:local_reranker.score_items(q,items,limit=len(items)),timeout)
     except Exception as error:
         log.info('reranker score skipped url=%s reason=%s',url,type(error).__name__)
         return {}
@@ -496,6 +531,7 @@ async def find(req:FindRequest):
         results.append(result)
         if req.role:
             ROLE_MEMORY[p['url']]=(ROLE_TOPICS.get(req.role.lower(),req.role),time.monotonic()+600)
+    results=_ensure_multipart_top3(results,ranked,req.query)
     if not results and candidates:
         for item in sorted(candidates,key=_find_page_order):
             if len(results) >= 10: break
@@ -526,9 +562,20 @@ async def inspect(req:InspectRequest):
     warnings=list(page['warnings'])
     if injected_ids and not any(w.get('code')=='injection' for w in warnings):
         warnings.append({'code':'injection','detail':'A user post containing instruction-like text was omitted.'})
-    keyword_order=rank_slices(safe_slices,req.query,role_topic,document_context)
+    scored_order=score_slices(safe_slices,req.query,role_topic,document_context)
+    keyword_order=[item for _,item in scored_order]
     try:
-        slices=await rerank_cached(req.url,ranking_query,keyword_order,6)
+        if rerank_slices is not _DEFAULT_RERANK_SLICES:
+            slices=await rerank_cached(req.url,ranking_query,keyword_order,6)
+        else:
+            rerank_head=list(keyword_order[:15])
+            seen_ids={s['slice_id'] for s in rerank_head}
+            for s in keyword_order[15:80]:
+                if s.get('kind')=='table' and s['slice_id'] not in seen_ids and len(rerank_head)<30:
+                    rerank_head.append(s)
+                    seen_ids.add(s['slice_id'])
+            scores=await rerank_scores_cached(req.url,ranking_query,rerank_head,6)
+            slices=local_reranker.fuse_slice_scores(scored_order,scores)
     except Exception:
         slices=keyword_order
     slices=sorted(slices,key=lambda s:(is_low_value_slice(s) or is_caption_or_header(s),
@@ -541,6 +588,8 @@ async def inspect(req:InspectRequest):
             warnings.append({'code':'partial','detail':'Page yielded no usable slices; extraction fallback unavailable.'})
         return {'outline':[],'warnings':warnings}
     top_slices=[s if (pinned and s['slice_id']==pinned['slice_id']) else project_table_slice(s,req.query,document_context) for s in slices[:8]]
+    if top_slices and not (pinned and top_slices[0]['slice_id']==pinned['slice_id']):
+        top_slices[0]=merge_neighbor_slice(top_slices[0],safe_slices)
     cache.remember_open_slices(req.url,req.account,top_slices,warnings,page.get('date'))
     return {'outline':[SliceOutline(**{k:s[k] for k in ('slice_id','kind','title','tokens')}) for s in top_slices],'warnings':warnings}
 
@@ -550,17 +599,26 @@ async def open_slice(req:OpenRequest):
     if snapshot and not _injected_user_post(snapshot):
         return OpenReply(slice_id=snapshot['slice_id'],kind=snapshot['kind'],content=snapshot['content'],
                          date=snapshot.get('date'),warnings=snapshot.get('warnings',[]))
-    base_id,row_indices=parse_projected_slice_id(req.slice_id)
+    merged_ids=parse_merged_slice_id(req.slice_id)
+    base_id,row_indices=(None,None) if merged_ids else parse_projected_slice_id(req.slice_id)
     try: page=await asyncio.wait_for(load_page(req.url,req.account),timeout=15)
     except asyncio.TimeoutError:return JSONResponse(status_code=503,content={'error':{'code':'internal','message':'Open deadline exceeded.'}})
     if page and not page.get('login_required'):
-        for s in page['slices']:
-            if s['slice_id']==base_id:
-                if _injected_user_post(s): break
-                if row_indices is not None:
-                    s=materialize_table_rows(s,row_indices)
-                    if s['slice_id']!=req.slice_id: break
-                return OpenReply(slice_id=s['slice_id'],kind=s['kind'],content=s['content'],date=s.get('date'),warnings=page['warnings'])
+        if merged_ids:
+            by_id={s['slice_id']:s for s in page['slices']}
+            first,second=by_id.get(merged_ids[0]),by_id.get(merged_ids[1])
+            if first and second and not _injected_user_post(first) and not _injected_user_post(second):
+                merged=materialize_merged_slice(first,second)
+                if merged['slice_id']==req.slice_id:
+                    return OpenReply(slice_id=merged['slice_id'],kind=merged['kind'],content=merged['content'],date=merged.get('date'),warnings=page['warnings'])
+        else:
+            for s in page['slices']:
+                if s['slice_id']==base_id:
+                    if _injected_user_post(s): break
+                    if row_indices is not None:
+                        s=materialize_table_rows(s,row_indices)
+                        if s['slice_id']!=req.slice_id: break
+                    return OpenReply(slice_id=s['slice_id'],kind=s['kind'],content=s['content'],date=s.get('date'),warnings=page['warnings'])
     return JSONResponse(status_code=404,content={'error':{'code':'not_found','message':'No such slice.'}})
 
 if __name__=='__main__':

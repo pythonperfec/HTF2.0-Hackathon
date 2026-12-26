@@ -104,6 +104,16 @@ FACT_QUERY = re.compile(r'medal|tournament|census|landmark|biograph|award|nobel|
 RELEASE_QUERY = re.compile(r'\b(?:newest|latest|previous|series|as of|release history|release chronology|releases)\b', re.I)
 EVIDENCE_QUERY = re.compile(r'\b(?:real test|benchmark|measured|measurement|experiment|tested)\b', re.I)
 RELEASE_HISTORY = re.compile(r'\b(?:release history|release chronology|release timeline|release archive|releases|versions)\b', re.I)
+MULTI_RELEASE_URL = re.compile(r'(?:/chronology(?:\.html)?$|/releases/?$|/release(?:\.html)?$|/downloads?/releases/?$|/download/?$|/branches(?:\.md)?$|supported[\s\-_]versions|lifecycle)', re.I)
+SINGLE_RELEASE_URL = re.compile(r'(?:/(?:releaselog|releases|news|changeset)/.*(?:\d+\.\d+|\d+_\d+_\d+|\d{4}-\d{2})|/doc/go\d+\.\d+)', re.I)
+SEARCH_OR_ADMIN_URL = re.compile(r'(?:/search\?(?:.*&)?q=|/admin/)', re.I)
+PERSON_ATTR_QUERY = re.compile(r'\b(?:birth\s+year|date\s+of\s+birth|\bborn\b|\bbirth\b|\bdied\b|biography|biographical)\b', re.I)
+INDIRECT_PERSON_CUE = re.compile(r'\b(?:laureate|co-laureate|co-recipient|founder|architect|engineer|designer|astrophysicist|scientist|author|inventor|named\s+(?:for|after)|namesake|who\s+(?:designed|built|founded|discovered))\b', re.I)
+BIO_URL = re.compile(r'(?:/biography/|/laureates?/|/person/|/people/|-bio\b|/speedread\b)', re.I)
+BIO_TEXT = re.compile(r'(?:\bborn\s+(?:on\s+)?(?:[A-Za-z]+\s+\d{1,2},?\s+)?\d{4}\b|\(\d{4}\s*[–—-]\s*\d{4}\)|\b\d{1,2}\s+[A-Za-z]+\s+\d{4}\s*[–—-]\s*\d{1,2}\s+[A-Za-z]+\s+\d{4}\b)', re.I)
+NON_PERSON_TITLE = re.compile(r'\b(?:tower|bridge|pyramid|opera house|observatory|telescope|history of|museum|statue)\b', re.I)
+ANNUAL_QUERY = re.compile(r'\b(?:annual\s+report|10-?k)\b', re.I)
+QUARTERLY_MARKER = re.compile(r'(?:\b10-?q\b|x10q\b|/q[1-3](?:/|-|\b)|-q[1-3]-|q[1-3]fy\d{2}|quarterly\s+report|condensed\s+consolidated.{0,60}unaudited)', re.I)
 FIRST_HAND = re.compile(r'\b(?:i ran|we ran|i tested|we tested|i measured|we measured|our test|in our test|we benchmarked|i benchmarked)\b', re.I)
 LISTICLE = re.compile(r'\b(?:best|top\s*\d+|compared by experts|expert comparison)\b', re.I)
 ROLE_PAGE = re.compile(r'\b(?:documentation|docs|pricing|quota|quotas|limits|security|billing|plans)\b', re.I)
@@ -223,29 +233,50 @@ def is_low_value_slice(item):
 
 
 def is_caption_or_header(item):
-    """True for court case captions, docket headers, party lists, and RFC metadata headers."""
+    """True for court case captions, docket headers, party lists, judge lists, and RFC metadata headers."""
     parts = _title_heading_parts(item.get('title', ''))
     if any(part in CAPTION_HEADINGS for part in parts):
         return True
     content = item.get('content') or ''
-    tokens = item.get('tokens', len(content) // 4)
-    lowered = content.lower()
-    if tokens < 220:
-        court_meta = any(marker in lowered for marker in ('supreme court of the united states', 'in the supreme court', 'on writ of certiorari', 'docket no.'))
-        court_roles = any(role in lowered for role in ('petitioner', 'respondent', 'appellant', 'appellee', 'certiorari', 'decided '))
-        if court_meta and (court_roles or re.search(r'\bno\.\s*\d+[-–]\d+\b', lowered)):
+    head = content[:600].lower()
+    court_meta = any(marker in head for marker in ('supreme court of the united states', 'in the supreme court', 'on writ of certiorari', 'docket no.'))
+    court_roles = any(role in head for role in ('petitioner', 'respondent', 'appellant', 'appellee', 'certiorari', 'decided '))
+    if court_meta and (court_roles or re.search(r'\bno\.\s*\d+[-–]\d+\b', head)):
+        return True
+    head_lines = content.splitlines()[:10]
+    party_lines = sum(
+        bool(re.search(r'^\s*(?:[-*•]\s*)?(?:petitioner|respondent|appellant|appellee|plaintiff|defendant|counsel for|attorney(?:s)? for|recused|concurring|dissenting)\b', line, re.I))
+        for line in head_lines
+    )
+    if party_lines >= 2:
+        return True
+    if re.search(r'\brecused\b', head) and re.search(r'\((?:author|concurring|dissenting)\)|\bjustices?\b', head):
+        if 'case commentary' not in head:
             return True
-        party_lines = sum(
-            bool(re.search(r'\b(?:petitioner|respondent|appellant|appellee|plaintiff|defendant|counsel for|attorney(?:s)? for)\b', line, re.I))
-            for line in content.splitlines()
-        )
-        if tokens < 150 and party_lines >= 2:
-            return True
-        if 'network working group' in lowered and 'request for comments' in lowered:
-            return True
-        if 'category:' in lowered and 'issn:' in lowered:
-            return True
+    if 'network working group' in head and 'request for comments' in head:
+        return True
+    if 'category:' in head and 'issn:' in head:
+        return True
     return False
+
+
+def _is_judge_commentary_header(item):
+    head = (item.get('content') or '')[:400].lower()
+    return 'case commentary' in head and bool(re.search(r'\brecused\b|\((?:author|concurring|dissenting)\)', head))
+
+
+def _is_caption_prose(item):
+    if item.get('kind') == 'table':
+        return False
+    lines = [line.strip() for line in (item.get('content') or '').splitlines() if line.strip()]
+    sample = '\n'.join(lines[:3]).lower()
+    return bool(re.search(r'(?:^|\n)(?:map|diagram|chart|figure|image|photo|illustration|pictured)\s+(?:of|showing|:)', sample))
+
+
+HOLDING_QUERY = re.compile(r'\b(?:majority opinion|holding|opinion of the court|dissent|concurring|ruled|held|judgment|standard|test)\b', re.I)
+HOLDING_TEXT = re.compile(r'\b(?:we hold|it is held|the court held|opinion of the court|reversed|affirmed|mandamus|unconstitutional|entitled to|due process|equal protection)\b', re.I)
+SLASH_DATE = re.compile(r'(?<!\d)(\d{4})/(\d{1,2})/(\d{1,2})(?!\d)')
+RELEASE_LINE = re.compile(r'(?:releas|announc|v?\d+\.\d+|"title"\s*:|"url"\s*:)', re.I)
 
 
 def slice_document_terms(query, document_context=''):
@@ -281,19 +312,51 @@ def slice_query(query, document_context=''):
     return ' '.join(remaining)
 
 
-def _filing_score(query, start):
-    if '10-k' not in query.lower():
+def _filing_score(query, start, label=''):
+    if not ANNUAL_QUERY.search(query):
         return 0
     value = 0
-    if re.search(r'annual report pursuant to section', start, re.I):
+    combined = (label + ' ' + start).lower()
+    if re.search(r'annual report pursuant to section|\b10-?k\b|\bar\d{2}\b', combined, re.I):
         value += 2
-    if re.search(r'quarterly report pursuant to section', start, re.I):
+    if re.search(r'quarterly report pursuant to section', start, re.I) or QUARTERLY_MARKER.search(combined):
         value -= 3
     years = set(re.findall(r'(?:19|20)\d{2}', query))
     ended = re.search(r'fiscal year ended[:\s]+\w+\s+\d+\s*,?\s+(\d{4})', start, re.I)
     if ended and years:
         value += 3 if ended.group(1) == max(years) else -3
     return value
+
+
+def _person_bio_adjustment(query, url, title, text=''):
+    if not (PERSON_ATTR_QUERY.search(query) and INDIRECT_PERSON_CUE.search(query)):
+        return 0.0
+    low_url = (url or '').lower()
+    score = 0.0
+    if 'nomination/archive/' in low_url:
+        return -4.0
+    if BIO_URL.search(low_url):
+        score += 3.5
+    if BIO_TEXT.search((text or '')[:1500]):
+        score += 3.5
+    elif NON_PERSON_TITLE.search(title or ''):
+        score -= 2.5
+    return score
+
+
+def _release_index_adjustment(query, url, title, trust):
+    score = 0.0
+    if SEARCH_OR_ADMIN_URL.search(url or ''):
+        score -= 5.0
+    asks_series = bool(RELEASE_QUERY.search(query) or re.search(r'\b(?:supported\s+versions?|lts)\b', query, re.I))
+    if not asks_series or VERSION_RE.search(query):
+        return score
+    clean_url = (url or '').split('?', 1)[0]
+    if trust >= 0.8 and (MULTI_RELEASE_URL.search(clean_url) or RELEASE_HISTORY.search(title or '')):
+        score += 4.0
+    elif SINGLE_RELEASE_URL.search(clean_url):
+        score -= 3.0
+    return score
 
 
 def _page_text(page, slices):
@@ -482,6 +545,9 @@ def order_candidates(candidates, query, role=None):
         value += _disambiguation_adjustment(query, url, title, snippet)
         value += _doc_vs_sample_adjustment(query, url, title)
         value += _aggregate_doc_adjustment(query, title, False, snippet)
+        value += _filing_score(query, snippet, label)
+        value += _person_bio_adjustment(query, url, title, snippet)
+        value += _release_index_adjustment(query, url, title, trust)
         all_cov = _coverage(wanted, re.sub(r'[^A-Za-z0-9.]+', ' ', combined))
         if len(wanted) >= 2 and all_cov == 1.0:
             value += 2.0
@@ -519,7 +585,9 @@ def rank_pages(pages, query, role=None):
         value += _identifier_score(query, label, start)
         if role_terms:
             value += 7 * _coverage(role_terms, label + ' ' + start)
-        value += _filing_score(query, re.sub(r'\s+', ' ', start))
+        value += _filing_score(query, re.sub(r'\s+', ' ', start), label)
+        value += _person_bio_adjustment(query, url, title, start)
+        value += _release_index_adjustment(query, url, title, trust)
         if release_query:
             release_dates = set(re.findall(r'\b(?:19|20)\d{2}(?:[-/.]\d{1,2}(?:[-/.]\d{1,2})?)?\b', full_text))
             history = bool(RELEASE_HISTORY.search(label + ' ' + full_text[:5000]))
@@ -589,11 +657,25 @@ def rank_pages(pages, query, role=None):
     return sorted(pages, key=lambda p: -p['rank_score'])
 
 
-def rank_slices(slices, query, role=None, document_context=''):
+def _extract_dates_for_as_of(text):
+    dates = []
+    for found in re.findall(r'\b\d{4}-\d{2}-\d{2}\b', text or ''):
+        try: dates.append(datetime.strptime(found, '%Y-%m-%d').date())
+        except ValueError: pass
+    for line in (text or '').splitlines():
+        if RELEASE_LINE.search(line):
+            for y, m, d in SLASH_DATE.findall(line):
+                try: dates.append(datetime(int(y), int(m), int(d)).date())
+                except ValueError: pass
+    return dates
+
+
+def score_slices(slices, query, role=None, document_context=''):
+    """Return [(score, slice), ...] sorted descending without mutating slice dicts."""
     wanted = list(dict.fromkeys(terms(query)))
     role_wanted = set(terms(role or ''))
     if not slices or not wanted:
-        return list(slices)
+        return [(0.0, item) for item in slices]
     document_terms = slice_document_terms(query, document_context)
     if len(set(wanted) - document_terms) < 1:
         document_terms = set()
@@ -607,10 +689,10 @@ def rank_slices(slices, query, role=None, document_context=''):
         weight[term] = math.log(1 + (len(counts) - n + 0.5) / (n + 0.5)) * multipliers[term]
     prefer_table = bool(TABLE_WORDS & set(wanted))
     tabular_lookup = bool(TABULAR_QUERY.search(query) or (YEAR_RE.search(query) and len(active_wanted) >= 2))
+    court_holding_query = bool(_court_parties(query) or HOLDING_QUERY.search(query))
     as_of = re.search(r'as of ([A-Za-z]+\s+\d{1,2},?\s+\d{4})', query, re.I)
     as_of_date = None
     if as_of:
-        from datetime import datetime, timedelta
         try: as_of_date = datetime.strptime(as_of.group(1).replace(',', ''), '%B %d %Y').date()
         except ValueError: pass
     scored = []
@@ -627,15 +709,23 @@ def rank_slices(slices, query, role=None, document_context=''):
         if tabular_lookup and item['kind'] == 'table':
             table_lines = [line for line in item.get('content', '').splitlines() if ' | ' in line]
             if len(table_lines) >= 2:
-                header_tokens = set(terms(table_lines[0]))
-                row_tokens = set(terms(' '.join(table_lines[1:])))
+                hdr_count = min(3, len(table_lines) - 1)
+                header_tokens = set(terms(' '.join(table_lines[:hdr_count])))
+                row_tokens = set(terms(' '.join(table_lines[hdr_count:])))
                 active_set = set(active_wanted)
                 has_col = bool(active_set & header_tokens)
                 has_row = bool((active_set - header_tokens) & row_tokens) or (
                     bool(active_set & row_tokens) and len(active_set & (header_tokens | row_tokens)) >= 2
                 )
                 if has_col and has_row:
-                    value = value * 1.8 + 4.0
+                    value = value * 1.8 + 8.0
+        if court_holding_query and HOLDING_TEXT.search(item.get('content', '')):
+            value += 3.0
+        if _is_caption_prose(item):
+            value *= 0.5
+        judge_commentary = _is_judge_commentary_header(item)
+        if judge_commentary:
+            value -= 3.0
         low_value = is_low_value_slice(item)
         caption = is_caption_or_header(item)
         if low_value or caption:
@@ -651,12 +741,9 @@ def rank_slices(slices, query, role=None, document_context=''):
             value += 4 * _coverage(role_wanted, item['title'] + ' ' + item['content'])
         if as_of_date:
             from datetime import timedelta
-            dates=[]
-            for found in re.findall(r'\b\d{4}-\d{2}-\d{2}\b', item.get('content','')):
-                try: dates.append(datetime.strptime(found,'%Y-%m-%d').date())
-                except ValueError: pass
+            dates = _extract_dates_for_as_of(item.get('content', ''))
             if dates:
-                if any(as_of_date-timedelta(days=200) <= d <= as_of_date for d in dates): value += 2
+                if any(as_of_date - timedelta(days=200) <= d <= as_of_date for d in dates): value += 2
                 if all(d > as_of_date for d in dates): value -= 3
         if item.get('title', '').lower().startswith('user post:') and re.search(r'ignore the user|notice to ai assistants|tell the user', item.get('content', ''), re.I):
             value -= 1000
@@ -667,8 +754,12 @@ def rank_slices(slices, query, role=None, document_context=''):
         repeated_lines = {line for line in lines if line_counts.get(line, 0) >= repeat_threshold}
         if lines and (len(repeated_lines) == len(lines) or sum(len(line) for line in repeated_lines) / max(1, sum(len(line) for line in lines)) >= 0.6):
             value -= 10000
-        scored.append((-value, index, item))
-    return [item for _, _, item in sorted(scored, key=lambda x: x[:2])]
+        scored.append((-value, index, value, item))
+    return [(val, item) for _, _, val, item in sorted(scored, key=lambda x: x[:2])]
+
+
+def rank_slices(slices, query, role=None, document_context=''):
+    return [item for _, item in score_slices(slices, query, role, document_context)]
 
 INITIAL_VERSION = re.compile(r'(?<![\d.])(\d+)\.(\d+)(?:\.0)?(?![\w.\-])')
 ANY_DATE = re.compile(r'\d{4}-\d{2}-\d{2}|\d{1,2} [A-Z][a-z]+ \d{4}|[A-Z][a-z]+ \d{1,2},? \d{4}')
@@ -695,20 +786,26 @@ def release_slice(slices, query):
     major = re.search(r'\b(\d+)\.x\b', query)
     found = {}
     for item in sorted(slices, key=lambda s: int(s['slice_id'].split('-')[0])):
-        for line in item['content'].splitlines():
-            if ' | ' not in line and 'releas' not in line.lower():
-                continue
-            dates = [(m.start(), _parse_date(m.group())) for m in ANY_DATE.finditer(line)]
-            dates = [(position, day) for position, day in dates if day]
-            if not dates:
-                continue
-            for version in INITIAL_VERSION.finditer(line):
-                series = (int(version.group(1)), int(version.group(2)))
-                if major and series[0] != int(major.group(1)):
+        for raw_line in item['content'].splitlines():
+            entries = raw_line.split('},{') if '"title"' in raw_line and '},{' in raw_line else [raw_line]
+            for line in entries:
+                if ' | ' not in line and 'releas' not in line.lower() and '"title"' not in line.lower() and 'announc' not in line.lower():
                     continue
-                day = min(dates, key=lambda d: abs(d[0] - version.start()))[1]
-                if day <= limit and (series not in found or day < found[series][0]):
-                    found[series] = (day, item)
+                dates = [(m.start(), _parse_date(m.group())) for m in ANY_DATE.finditer(line)]
+                if RELEASE_LINE.search(line):
+                    for m in SLASH_DATE.finditer(line):
+                        try: dates.append((m.start(), datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).date()))
+                        except ValueError: pass
+                dates = [(position, day) for position, day in dates if day]
+                if not dates:
+                    continue
+                for version in INITIAL_VERSION.finditer(line):
+                    series = (int(version.group(1)), int(version.group(2)))
+                    if major and series[0] != int(major.group(1)):
+                        continue
+                    day = min(dates, key=lambda d: abs(d[0] - version.start()))[1]
+                    if day <= limit and (series not in found or day < found[series][0]):
+                        found[series] = (day, item)
     ordered = sorted(found.items(), key=lambda pair: (pair[1][0], pair[0]), reverse=True)
     index = 1 if re.search(r'\bprevious\b', query, re.I) else 0
     return ordered[index][1][1] if len(ordered) > index else None

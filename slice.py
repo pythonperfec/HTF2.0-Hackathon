@@ -468,7 +468,9 @@ def materialize_table_rows(item, row_indices):
     valid = [i for i in sorted(set(row_indices)) if 0 <= i < len(data_rows)]
     if not valid:
         return item
-    content = '\n'.join([*prefix, *header, *(data_rows[i] for i in valid)])
+    # Keep the heading path plus short non-prose caption lines; drop multi-sentence intro prose.
+    kept_prefix = prefix[:1] + [line for line in prefix[1:] if len(line) <= 120 and not line.endswith('.')]
+    content = '\n'.join([*kept_prefix, *header, *(data_rows[i] for i in valid)])
     encoded = _encode_ranges(valid)
     projected_id = f"{item['slice_id']}.r{encoded}"
     if len(projected_id) > 190:
@@ -477,21 +479,20 @@ def materialize_table_rows(item, row_indices):
 
 
 def project_table_slice(item, query, document_context=''):
-    """For 10+ data-row non-financial tables, return title, header, and matching rows verbatim."""
+    """For 4+ data-row non-financial tables, return title, header, and matching rows verbatim."""
     if item.get('kind') != 'table' or is_financial_statement(item):
         return item
     prefix, header, data_rows = split_table_content(item.get('content', ''))
-    if len(data_rows) < 10 or not header:
+    if len(data_rows) < 4 or not header:
         return item
-    from rank import slice_document_terms, terms
-    doc_terms = slice_document_terms(query, document_context)
+    from rank import terms
     header_terms = set(terms(' '.join(header)))
     generic = {'table', 'value', 'total', 'count', 'number', 'score', 'rate', 'rank', 'list',
                'per', 'by', 'each', 'all', 'many', 'much', 'what', 'how', 'show', 'give', 'find',
                'compare', 'versus', 'between', 'row', 'rows', 'column', 'columns', 'country',
                'countries', 'team', 'teams', 'year', 'years', 'medal', 'medals', 'gold', 'silver', 'bronze'}
     wanted = set(terms(query))
-    candidates = (wanted - doc_terms - header_terms - generic) or (wanted - header_terms - generic)
+    candidates = wanted - header_terms - generic
     if not candidates:
         return item
     row_term_sets = [set(terms(row)) for row in data_rows]
@@ -504,6 +505,61 @@ def project_table_slice(item, query, document_context=''):
     if not matching or len(matching) >= len(data_rows):
         return item
     return materialize_table_rows(item, matching)
+
+
+def parse_merged_slice_id(slice_id):
+    match = re.fullmatch(r'([^.]+)\.m([^.]+)', slice_id or '')
+    if not match:
+        return None
+    return match.group(1), match.group(2)
+
+
+def materialize_merged_slice(first, second):
+    merged_id = f"{first['slice_id']}.m{second['slice_id']}"
+    if len(merged_id) > 190:
+        return first
+    content = first['content'].rstrip() + '\n' + second['content'].lstrip()
+    return {
+        **first,
+        'slice_id': merged_id,
+        'tokens': max(1, len(content) // 4),
+        'content': content,
+    }
+
+
+def merge_neighbor_slice(top_slice, all_slices, max_tokens=520):
+    """Merge a short section slice with its immediate eligible neighbor so slice 0 is complete."""
+    if not top_slice or top_slice.get('kind') != 'section' or top_slice.get('tokens', 0) >= 160:
+        return top_slice
+    if '.r' in top_slice.get('slice_id', '') or '.m' in top_slice.get('slice_id', ''):
+        return top_slice
+    if len(all_slices) < 3:
+        return top_slice
+    from rank import is_caption_or_header, is_low_value_slice
+    total_tokens = sum(s.get('tokens', 0) for s in all_slices) or 1
+    ordered = sorted(all_slices, key=lambda s: int(s['slice_id'].split('-')[0]))
+    pos = next((i for i, s in enumerate(ordered) if s['slice_id'] == top_slice['slice_id']), None)
+    if pos is None:
+        return top_slice
+    top_head = (top_slice.get('content') or '').splitlines()[0].split(' > ', 1)[0].strip().lower()
+    for neighbor_idx in (pos + 1, pos - 1):
+        if not (0 <= neighbor_idx < len(ordered)):
+            continue
+        neighbor = ordered[neighbor_idx]
+        if neighbor.get('kind') != 'section' or neighbor.get('tokens', 0) >= 200:
+            continue
+        if is_low_value_slice(neighbor) or is_caption_or_header(neighbor):
+            continue
+        if neighbor.get('title', '').startswith('User post:') and INJECTION.search(neighbor.get('content', '')):
+            continue
+        n_head = (neighbor.get('content') or '').splitlines()[0].split(' > ', 1)[0].strip().lower()
+        if top_head and n_head and top_head != n_head:
+            continue
+        combined = top_slice.get('tokens', 0) + neighbor.get('tokens', 0)
+        if combined <= max_tokens and combined / total_tokens <= 0.6:
+            first, second = (top_slice, neighbor) if pos < neighbor_idx else (neighbor, top_slice)
+            return materialize_merged_slice(first, second)
+    return top_slice
 
 
 def find_document_link(html, base_url, query=''):

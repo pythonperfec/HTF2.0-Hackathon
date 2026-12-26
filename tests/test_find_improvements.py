@@ -864,3 +864,117 @@ def test_no_full_coverage_penalty_and_filing_body_statement_not_penalized():
     ranked = rank.rank_pages(pages, 'alpha beta gamma delta protocol')
     # Without the -2.0 full-coverage penalty, score = 4*(1/5) + 3*(1/5) + 3*0.5 = 2.90.
     assert min(p['rank_score'] for p in ranked) > 2.5
+
+
+def test_find_prefers_annual_filing_over_quarterly_and_other_year(monkeypatch):
+    monkeypatch.setattr(server, 'FIXTURE_MODE', False)
+    monkeypatch.delenv('TAVILY_API_KEY', raising=False)
+    server.cache.clear()
+    annual = 'https://www.sec.gov/Archives/edgar/data/1/acme-2023-10k.htm'
+    quarterly = 'https://www.sec.gov/Archives/edgar/data/1/acme-20230331x10q.htm'
+    other_year = 'https://www.sec.gov/Archives/edgar/data/1/acme-2025-10k.htm'
+    candidates = [
+        {'url': quarterly, 'title': 'Acme Q1 2023 Form 10-Q', 'snippet': 'Acme quarterly report balance sheet'},
+        {'url': other_year, 'title': 'Acme 2025 Form 10-K', 'snippet': 'Acme annual report balance sheet'},
+        {'url': annual, 'title': 'Acme 2023 Form 10-K', 'snippet': 'Acme annual report balance sheet'},
+    ]
+    async def fake_search(*args): return candidates
+    async def fake_fetch(url, *args, **kwargs):
+        if '10q' in url:
+            text = '<h1>Acme Form 10-Q</h1><p>Quarterly report pursuant to section. Condensed consolidated balance sheet (unaudited).</p>'
+        elif '2025' in url:
+            text = '<h1>Acme 2025 Form 10-K</h1><p>Annual report pursuant to section. Fiscal year ended December 31, 2025. Balance sheet.</p>'
+        else:
+            text = '<h1>Acme 2023 Form 10-K</h1><p>Annual report pursuant to section. Fiscal year ended December 31, 2023. Balance sheet.</p>'
+        return {'status': 200, 'url': url, 'text': text, 'content': text.encode(), 'content_type': 'text/html', 'warnings': []}
+    async def no_rerank(url, query, items, timeout): return items
+    monkeypatch.setattr(server, 'search', fake_search)
+    monkeypatch.setattr(server, 'fetch', fake_fetch)
+    monkeypatch.setattr(server, 'rerank_cached', no_rerank)
+    monkeypatch.setattr(rerank_module, 'load', lambda: type('M', (), {'rerank': lambda self, q, cs: [3.0] * len(cs)})())
+    out = asyncio.run(server.find(server.FindRequest(contract='agent-search/1', query='Acme 2023 annual report balance sheet', role=None, freshness=None)))
+    assert out['results'][0].url == annual
+
+
+def test_find_dedupes_version_lang_and_html_variants_in_top_three(monkeypatch):
+    monkeypatch.setattr(server, 'FIXTURE_MODE', False)
+    monkeypatch.delenv('TAVILY_API_KEY', raising=False)
+    server.cache.clear()
+    candidates = [
+        {'url': 'https://docs.widget.org/en/3.12/library/removed.html', 'title': 'Removed modules', 'snippet': 'removed library modules'},
+        {'url': 'https://docs.widget.org/pl/3/library/removed.html', 'title': 'Removed modules PL', 'snippet': 'removed library modules'},
+        {'url': 'https://docs.widget.org/ko/3.14/library/removed', 'title': 'Removed modules KO', 'snippet': 'removed library modules'},
+        {'url': 'https://peps.widget.org/pep-9999', 'title': 'PEP 9999', 'snippet': 'removed library modules proposal'},
+    ]
+    async def fake_search(*args): return candidates
+    async def fake_fetch(url, *args, **kwargs):
+        text = f'<h1>{url}</h1><p>Unique body for {url} about removed library modules.</p>'
+        return {'status': 200, 'url': url, 'text': text, 'content': text.encode(), 'content_type': 'text/html', 'warnings': []}
+    monkeypatch.setattr(server, 'search', fake_search)
+    monkeypatch.setattr(server, 'fetch', fake_fetch)
+    monkeypatch.setattr(rerank_module, 'load', lambda: type('M', (), {'rerank': lambda self, q, cs: [3.0] * len(cs)})())
+    out = asyncio.run(server.find(server.FindRequest(contract='agent-search/1', query='removed library modules', role=None, freshness=None)))
+    assert [r.url for r in out['results']] == [
+        'https://docs.widget.org/en/3.12/library/removed.html',
+        'https://peps.widget.org/pep-9999',
+    ]
+
+
+def test_find_multipart_identifiers_cover_both_in_top_three(monkeypatch):
+    monkeypatch.setattr(server, 'FIXTURE_MODE', False)
+    monkeypatch.delenv('TAVILY_API_KEY', raising=False)
+    server.cache.clear()
+    candidates = [
+        {'url': 'https://vendor.test/notice-1', 'title': 'Recall lot ZX-200', 'snippet': 'Recall for lot ZX-200'},
+        {'url': 'https://vendor.test/notice-other', 'title': 'Recall lot ZX-050', 'snippet': 'Recall for lot ZX-050'},
+        {'url': 'https://vendor.test/store', 'title': 'Product page', 'snippet': 'Product recall info'},
+        {'url': 'https://vendor.test/notice-2', 'title': 'Recall lot ZX-100', 'snippet': 'Recall for lot ZX-100'},
+    ]
+    async def fake_search(*args): return candidates
+    async def fake_fetch(url, *args, **kwargs):
+        text = f'<h1>{url}</h1><p>Recall notice for {url}.</p>'
+        return {'status': 200, 'url': url, 'text': text, 'content': text.encode(), 'content_type': 'text/html', 'warnings': []}
+    monkeypatch.setattr(server, 'search', fake_search)
+    monkeypatch.setattr(server, 'fetch', fake_fetch)
+    monkeypatch.setattr(rerank_module, 'load', lambda: type('M', (), {'rerank': lambda self, q, cs: [3.0] * len(cs)})())
+    out = asyncio.run(server.find(server.FindRequest(contract='agent-search/1', query='Vendor recall lots ZX-100 ZX-200', role=None, freshness=None)))
+    top3_urls = {r.url for r in out['results'][:3]}
+    assert 'https://vendor.test/notice-1' in top3_urls and 'https://vendor.test/notice-2' in top3_urls
+
+
+def test_find_prefers_person_bio_over_landmark_and_release_index_over_single_release(monkeypatch):
+    monkeypatch.setattr(server, 'FIXTURE_MODE', False)
+    monkeypatch.delenv('TAVILY_API_KEY', raising=False)
+    server.cache.clear()
+    bio_candidates = [
+        {'url': 'https://en.wikipedia.org/wiki/Harbor_Tower', 'title': 'Harbor Tower', 'snippet': 'The Harbor Tower was built in 1955.'},
+        {'url': 'https://en.wikipedia.org/wiki/Biography_archive', 'title': 'Nomination archive', 'snippet': 'Archive record'},
+        {'url': 'https://encyclopedia.test/biography/mira-sol', 'title': 'Mira Sol', 'snippet': 'Mira Sol (1912–1998) designed the Harbor Tower.'},
+    ]
+    rel_candidates = [
+        {'url': 'https://cobalt.org/releaselog/2_4_1.html', 'title': 'Cobalt 2.4.1 release', 'snippet': 'Patch release 2.4.1 on 2025-07-01.'},
+        {'url': 'https://cobalt.org/search?q=release', 'title': 'Search results', 'snippet': 'Search release pages.'},
+        {'url': 'https://cobalt.org/chronology.html', 'title': 'Release history', 'snippet': 'All releases: 2023-01-01, 2024-02-01, 2025-03-01, 2025-07-01.'},
+    ]
+    async def fake_fetch(url, *args, **kwargs):
+        if 'mira-sol' in url:
+            text = '<h1>Mira Sol</h1><p>Mira Sol (born 1912) designed the Harbor Tower.</p>'
+        elif 'Harbor_Tower' in url:
+            text = '<h1>Harbor Tower</h1><p>A tall steel tower completed in 1955.</p>'
+        elif 'chronology' in url:
+            text = '<h1>Release history</h1><p>2023-01-01, 2024-02-01, 2025-03-01, 2025-07-01 releases.</p>'
+        else:
+            text = f'<h1>{url}</h1><p>Single release note.</p>'
+        return {'status': 200, 'url': url, 'text': text, 'content': text.encode(), 'content_type': 'text/html', 'warnings': []}
+    monkeypatch.setattr(server, 'fetch', fake_fetch)
+    monkeypatch.setattr(rerank_module, 'load', lambda: type('M', (), {'rerank': lambda self, q, cs: [3.0] * len(cs)})())
+
+    async def bio_search(*args): return bio_candidates
+    monkeypatch.setattr(server, 'search', bio_search)
+    bio_out = asyncio.run(server.find(server.FindRequest(contract='agent-search/1', query='biography birth year of the architect who designed the Harbor Tower', role=None, freshness=None)))
+    assert bio_out['results'][0].url == 'https://encyclopedia.test/biography/mira-sol'
+
+    async def rel_search(*args): return rel_candidates
+    monkeypatch.setattr(server, 'search', rel_search)
+    rel_out = asyncio.run(server.find(server.FindRequest(contract='agent-search/1', query='newest Cobalt release as of April 1 2025', role=None, freshness=None)))
+    assert rel_out['results'][0].url == 'https://cobalt.org/chronology.html'

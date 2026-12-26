@@ -188,7 +188,10 @@ def _language_dedupe_key(url):
     if not lang and parts and parts[0].lower() in KNOWN_LANG_CODES:
         lang = parts[0].lower()
         parts = parts[1:]
-    query_pairs = parse_qsl(_strip_tracking_query(parsed.query), keep_blank_values=True)
+    # Strip trailing .html/.htm and empty query values for near-duplicate detection.
+    if parts:
+        parts[-1] = re.sub(r'\.html?$', '', parts[-1], flags=re.I)
+    query_pairs = [(k, v) for k, v in parse_qsl(_strip_tracking_query(parsed.query), keep_blank_values=False)]
     kept_pairs = []
     for k, v in query_pairs:
         if k.lower() in LANG_QUERY_PARAMS and v.lower() in KNOWN_LANG_CODES:
