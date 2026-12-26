@@ -57,3 +57,26 @@ def test_find_cancels_other_fetches_after_three_pages(monkeypatch):
     assert len(out['results'])==6
     assert cancelled
 
+def test_timeout_ranks_loaded_pages_and_keeps_canonical_results_first(monkeypatch):
+    ordered_input=[]; rank_calls=0
+    async def fake_search(*a):
+        return [
+            {'url':'https://preferred.test/page','title':'Preferred','snippet':'preferred','canonical_priority':0},
+            {'url':'https://backup.test/page','title':'Backup','snippet':'backup','canonical_priority':1},
+        ]
+    async def fake_fetch(url,*a,**kw):
+        return {'status':200,'url':url,'text':f'loaded page {url}','content':b'loaded','content_type':'text/html','warnings':[]}
+    def fake_rank(pages,query,role):
+        nonlocal rank_calls
+        rank_calls+=1
+        if rank_calls==1: raise asyncio.TimeoutError
+        ordered_input.extend(pages)
+        return pages
+    monkeypatch.setattr(server,'search',fake_search); monkeypatch.setattr(server,'fetch',fake_fetch)
+    monkeypatch.setattr(server,'rank_pages',fake_rank); monkeypatch.setattr(server,'FIXTURE_MODE',False)
+    out=asyncio.run(server.find(request()))
+    assert [item.url for item in out['results']]==['https://preferred.test/page','https://backup.test/page']
+    assert len(ordered_input)==2
+    assert all(page['usable'] is True for page in ordered_input)
+    assert all('loaded page' in page['text'] for page in ordered_input)
+

@@ -97,6 +97,10 @@ def _dedupe_pages(pages):
         kept.append(page)
     return kept
 
+def _find_page_order(page):
+    priority=page.get('canonical_priority')
+    return (priority is None,priority if priority is not None else 99,page.get('usable') is False)
+
 def _main_heading(slices):
     headings=[]
     for item in slices:
@@ -332,8 +336,7 @@ async def find(req:FindRequest):
                 log.info('reranker skipped path=/find reason=deadline')
             else:
                 log.info('reranker skipped path=/find reason=too_few_candidates')
-            ranked=sorted(ranked,key=lambda page:(page.get('usable') is False,page.get('canonical_priority') is None,
-                                                    page.get('canonical_priority',99)))
+            ranked=sorted(ranked,key=_find_page_order)
             times['rank']=time.monotonic()-t
             return ranked
     try:
@@ -344,6 +347,7 @@ async def find(req:FindRequest):
         fallback=[{**item,'source_url':item['url'],'slices':[],'text':item.get('snippet',''),'usable':False}
                   for item in candidates if item['url'] not in loaded_urls]
         ranked=await asyncio.to_thread(rank_pages,loaded+fallback,req.query,role_topic)
+    ranked=sorted(ranked,key=_find_page_order)
     results=[]
     for p in ranked:
         if len(results) >= 10: break
@@ -355,6 +359,10 @@ async def find(req:FindRequest):
         results.append(result)
         if req.role:
             ROLE_MEMORY[p['url']]=(ROLE_TOPICS.get(req.role.lower(),req.role),time.monotonic()+600)
+    if not results and candidates:
+        for item in sorted(candidates,key=_find_page_order)[:10]:
+            results.append(Result(url=item['url'],title=item.get('title') or item['url'],date=item.get('date'),
+                                  trust=.5,why=trust_reason(item['url'],req.query)[:300]))
     log.info(json.dumps({'path':'/find','candidates':len(candidates),'loaded_pages':successful_pages,
                          'failed_pages':len(failure_reasons),'failure_reasons':failure_reasons,
                          'timings':times,'total':time.monotonic()-started}))
