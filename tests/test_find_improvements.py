@@ -25,6 +25,31 @@ def test_same_site_canonical_is_used_and_cross_site_canonical_is_ignored():
     assert server._canonical_url('<link rel="canonical" href="https://else.test/x">', 'https://same.test/page') is None
 
 
+def test_canonical_does_not_cross_versions_languages_or_repeat_path_segments():
+    assert server._canonical_url('<link rel="canonical" href="/docs/current">', 'https://same.test/docs/7.3') is None
+    localized='<html lang="en"><head><link rel="canonical" href="/fr/manual"></head></html>'
+    assert server._canonical_url(localized,'https://same.test/en/manual') is None
+    repeated='<link rel="canonical" href="/text/347/supremecourt/text/347/483">'
+    assert server._canonical_url(repeated,'https://same.test/case') is None
+
+
+def test_versioned_page_is_returned_and_cached_under_requested_url(monkeypatch):
+    server.cache.clear(); monkeypatch.setattr(server,'FIXTURE_MODE',False)
+    source='https://versioned.test/docs/7.3'
+    canonical='https://versioned.test/docs/current'
+    async def fake_search(*args): return [{'url':source,'title':'Versioned manual'}]
+    async def fake_fetch(url,*args,**kwargs):
+        return {'status':200,'url':url,'text':'<html><head><link rel="canonical" href="/docs/current"></head><body><h1>Manual 7.3</h1><p>Versioned content.</p></body></html>',
+                'content':b'html','content_type':'text/html','warnings':[]}
+    monkeypatch.setattr(server,'search',fake_search); monkeypatch.setattr(server,'fetch',fake_fetch)
+    from fastapi.testclient import TestClient
+    with TestClient(server.app) as client:
+        response=client.post('/find',json={'contract':'agent-search/1','query':'manual version','role':None,'freshness':None})
+    assert response.json()['results'][0]['url']==source
+    assert server.cache.get(source,None) is not None
+    assert server.cache.get(canonical,None) is None
+
+
 class FakeResponse:
     def __init__(self, body): self.body = body
     def raise_for_status(self): pass

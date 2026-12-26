@@ -1,7 +1,7 @@
 import asyncio, hashlib, json, logging, os, re, sys, time
 from threading import RLock
 from typing import Any
-from urllib.parse import urljoin, urlparse, urlsplit, urlunsplit
+from urllib.parse import unquote, urljoin, urlparse, urlsplit, urlunsplit
 import uvicorn
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse, Response
@@ -59,11 +59,40 @@ def _same_site(left,right):
     def host(url): return (urlparse(url).hostname or '').lower().removeprefix('www.')
     return host(left)==host(right)
 
+def _version_segments(url):
+    markers=[]
+    for segment in (part.lower() for part in urlsplit(url).path.split('/') if part):
+        if re.fullmatch(r'v?\d+(?:\.\d+)+(?:[-+][a-z0-9.-]+)?',segment) or segment in {'current','latest','stable','next','dev','development'}:
+            markers.append(segment)
+    return markers
+
+def _url_language(url):
+    parsed=urlparse(url); host=(parsed.hostname or '').lower()
+    if host.endswith('.wikipedia.org'):
+        return host.split('.',1)[0]
+    first=(parsed.path.strip('/').split('/',1)[0] if parsed.path.strip('/') else '').lower()
+    return first if re.fullmatch(r'[a-z]{2}(?:-[a-z]{2})?',first) else ''
+
+def _has_repeated_path(url):
+    parts=[unquote(part).lower() for part in urlsplit(url).path.split('/') if part]
+    for width in range(2,len(parts)//2+1):
+        for start in range(len(parts)-2*width+1):
+            if parts[start:start+width] in [parts[pos:pos+width] for pos in range(start+width,len(parts)-width+1)]:
+                return True
+    return False
+
 def _canonical_url(text,url):
     try:
         node=LexborHTMLParser(text).css_first('link[rel~="canonical"][href]')
         target=clean_candidate_url(urljoin(url,node.attributes.get('href',''))) if node else None
-        return target if target and _same_site(url,target) else None
+        if not target or not _same_site(url,target) or _has_repeated_path(target): return None
+        source_versions,target_versions=_version_segments(url),_version_segments(target)
+        if source_versions!=target_versions and (source_versions or target_versions): return None
+        source_language=_language(text,url) or _url_language(url)
+        target_language=_url_language(target)
+        if source_language and target_language and source_language.lower()!=target_language.lower(): return None
+        if bool(source_language)!=bool(target_language) and _url_language(url): return None
+        return target
     except Exception:
         return None
 
