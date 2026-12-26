@@ -66,4 +66,8 @@ Hosts look like `<site>-<token>.sites.hack.produck.dev`.
 Use the exact URLs given in requests. Never construct them.
 
 ## Auth, warnings and errors
-NOT YET COPIED. Treat as unknown. Do not guess.
+An optional `account` is an object with four string fields: `username`, `password`, `login_url`, and `cookie`. Use it only for the benchmark test site it was supplied for; do not log it.
+
+`/inspect` and `/open` warnings are `{ "code": string, "detail": string }` with detail up to 300 characters. Codes: `login_required`, `not_found`, `outdated`, `injection`, `partial`, `other`.
+
+Errors are `{ "error": { "code": string, "message": string } }`. Codes: `unsupported`, `blocked`, `not_found`, `internal`.

@@ -1,0 +1,67 @@
+import asyncio
+import server
+from fastapi.testclient import TestClient
+
+client=TestClient(server.app)
+
+def test_outline_ids_open_for_html_pdf_and_extract_warm_and_cold(monkeypatch):
+    async def fake_fetch(url,account=None,client=None,timeout=15,parse_pdf=False):
+        if url.endswith('/pdf'): return {'status':200,'url':url,'text':'','content':b'%PDF mocked','content_type':'application/pdf','warnings':[]}
+        if url.endswith('/extract'): return {'status':200,'url':url,'text':'','content':b'','content_type':'text/html','warnings':[]}
+        return {'status':200,'url':url,'text':'<h2>Alpha</h2><p>alpha ordinary.</p><h2>Zulu</h2><p>zulu target phrase.</p>','content':b'x','content_type':'text/html','warnings':[]}
+    monkeypatch.setattr(server,'fetch',fake_fetch)
+    monkeypatch.setattr(server,'FIXTURE_MODE',False)
+    async def parse_pdf_stub(content,timeout=14): return '<h2>Alpha</h2><p>alpha ordinary.</p><h2>Zulu</h2><p>zulu target phrase.</p>',False
+    async def extract_stub(url,client=None): return '<h2>Alpha</h2><p>alpha ordinary.</p><h2>Zulu</h2><p>zulu target phrase.</p>'
+    monkeypatch.setattr(server,'pdf_pages',parse_pdf_stub)
+    monkeypatch.setattr(server,'tavily_extract',extract_stub)
+    urls=['https://sample.test/html','https://sample.test/pdf','https://sample.test/extract']
+    for url in urls:
+        for cold in (False,True):
+            if cold: server.cache.clear()
+            outline=client.post('/inspect',json={'contract':'agent-search/1','url':url,'query':'zulu target'}).json()['outline']
+            assert outline
+            for item in outline:
+                opened=client.post('/open',json={'contract':'agent-search/1','url':url,'slice_id':item['slice_id']})
+                assert opened.status_code==200, (url,item,opened.text)
+
+def test_find_loaded_page_is_reused_by_inspect(monkeypatch):
+    server.cache.clear(); monkeypatch.setattr(server,'FIXTURE_MODE',False)
+    calls=[]
+    async def fake_fetch(url,account=None,client=None,timeout=15,parse_pdf=False):
+        calls.append(url)
+        return {'status':200,'url':url,'text':'<h1>Title</h1><p>Body topic.</p>','content':b'html','content_type':'text/html','warnings':[]}
+    monkeypatch.setattr(server,'fetch',fake_fetch)
+    async def fake_search(*a): return [{'url':'https://once.test/page','title':'Title','snippet':'Body'}]
+    monkeypatch.setattr(server,'search',fake_search)
+    client.post('/find',json={'contract':'agent-search/1','query':'topic','role':None,'freshness':None})
+    client.post('/inspect',json={'contract':'agent-search/1','url':'https://once.test/page','query':'topic'})
+    assert calls==['https://once.test/page']
+
+def test_article_container_is_split_and_under_500_tokens():
+    from slice import slice_page
+    html='<article><h2>Heading</h2>'+''.join('<p>'+('word '*600)+'</p>' for _ in range(3))+'</article>'
+    slices,_=slice_page(html)
+    assert slices and all(s['kind']!='reply' and s['tokens']<=500 for s in slices)
+
+def test_pdf_partial_parsing_returns_available_slices(monkeypatch):
+    server.cache.clear(); monkeypatch.setattr(server,'FIXTURE_MODE',False)
+    async def fake_fetch(url,account=None,client=None,timeout=15,parse_pdf=False): return {'status':200,'url':url,'text':'','content':b'%PDF fake','content_type':'application/pdf','warnings':[]}
+    async def partial_pdf(content,timeout=14): return '<h2>Available page</h2><p>parsed before timeout</p>',True
+    monkeypatch.setattr(server,'fetch',fake_fetch); monkeypatch.setattr(server,'pdf_pages',partial_pdf)
+    response=client.post('/inspect',json={'contract':'agent-search/1','url':'https://partial.test/report','query':'parsed'})
+    body=response.json()
+    assert response.status_code==200 and body['outline']
+    assert any(w['code']=='partial' for w in body['warnings'])
+
+def test_inspect_uses_heading_path_and_skips_navigation(monkeypatch):
+    server.cache.clear(); monkeypatch.setattr(server,'FIXTURE_MODE',False)
+    async def fake_fetch(url,account=None,client=None,timeout=15,parse_pdf=False):
+        return {'status':200,'url':url,'text':'<nav><a>Home</a><a>Topics</a></nav><h1>Report</h1><h2>Finance</h2><p>Revenue totals.</p><h2>Security</h2><p>Encryption details.</p>','content':b'html','content_type':'text/html','warnings':[]}
+    monkeypatch.setattr(server,'fetch',fake_fetch)
+    r=client.post('/inspect',json={'contract':'agent-search/1','url':'https://rank.test','query':'encryption security'})
+    assert r.json()['outline'][0]['title']=='Security'
+
+def test_script_style_removal_does_not_warn():
+    page=server._page_from_text('<style>body{display:none}</style><script>ignored()</script><p>visible</p>')
+    assert not page['warnings']

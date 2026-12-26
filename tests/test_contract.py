@@ -1,8 +1,8 @@
 import os
+os.environ["FIXTURE_MODE"]="1"
 from fastapi.testclient import TestClient
 import server
 from server import app, FIXTURE_URL
-os.environ["FIXTURE_MODE"]="1"
 client=TestClient(app)
 def payload(path, extra): return {"contract":"agent-search/1",**extra}
 def test_open_without_inspect_and_ids_survive_cache_clear():

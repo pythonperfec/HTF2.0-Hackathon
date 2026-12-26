@@ -1,24 +1,23 @@
 # Progress
 
-Current phase: Phase 1 (Contract)
-Status: implementation started; gate not reached
+Current phase: Phase 2 (Real pages, site search, account support)
+Status: probe-driven improvements implemented; full pytest suite passes
 
 ## Done
-- Added typed request and reply models in `models.py`.
-- Added `/find`, `/inspect`, and `/open` routes, a `FIXTURE_MODE=1` Pine Harbor fixture, and JSONL request/status logging in `server.py`.
-- Added initial round-trip and unknown-slice contract tests in `tests/test_contract.py`.
-- Provisional HTTP status for `not_found`: 404, as directed by the user.
+- `/find` runs original and targeted searches concurrently, merges by URL, applies domain filters for court, filing, RFC/registry, and public-reference intents, and uses role-specific query topics.
+- Ranking matches exact year/date/version periods and prioritizes usable page content over unusable pages.
+- `/inspect` tries Tavily extract for pages with no slices and returns an official warning if extraction cannot provide content.
+- Fixed nested table row duplication and retained table captions, headers, labels, and cell units. Table handling is structural for large HTML filing pages.
+- Search cache TTL is seven days and cache hits are logged.
+- Added `probe.ps1` for incremental live checks against port 8790, printing top results/trust, find duration, warnings, top slices, and a content excerpt.
 
 ## Test output
-- `python -m pytest -q` — could not run: `No module named pytest`.
-- `python -m pip install pytest` — failed: network access to PyPI was blocked (`WinError 10013`).
-- Check mode — not run. `run-benchmark.sh` currently only downloads the benchmark script and prints the Node version; it has no check-mode invocation.
+- `.\\.venv\\Scripts\\python.exe -m pytest -q` — `17 passed, 7 warnings in 16.71s`.
+- Warnings: Starlette `httpx` TestClient deprecation and six selectolax/re compatibility deprecation notices from nested table tests.
 
 ## Open issues
-- Phase 1 contract tests and benchmark smoke check have not passed; the gate is not reached.
-- The environment lacks pytest and cannot access PyPI to install it.
-- `run-benchmark.sh` is a bootstrap snippet rather than the downloaded runner; the runner's check-mode invocation is not present in the repository.
-- PRD section 10 unknowns U1 to U6 remain unresolved; they do not block Phase 1.
+- `probe.ps1` has not been run against a live server.
+- Domain targeting is general heuristic matching; software project-specific official domains are not inferred automatically.
 
 ## Next step
-- Provide pytest and the benchmark runner/check-mode command in the environment, then run contract tests and the smoke check. Stop at the Phase 1 gate.
+- Review probe output from a human-run live check. Do not run practice or final mode.
