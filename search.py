@@ -6,7 +6,7 @@ import re
 import time
 from itertools import zip_longest
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import quote, urldefrag, urljoin, urlparse
 
 import httpx
 from selectolax.lexbor import LexborHTMLParser
@@ -16,6 +16,18 @@ CACHE_PATH = Path('.cache/search.json')
 TTL_SECONDS = 7 * 24 * 60 * 60
 ROLE_TOPICS = {'finance': 'pricing billing cost', 'engineering': 'limits quotas memory runtime',
                'security': 'security isolation encryption'}
+VENDOR_DOMAINS = {
+    'aws': ['aws.amazon.com'], 'amazon': ['aws.amazon.com'], 'google cloud': ['cloud.google.com'],
+    'cloudflare': ['cloudflare.com'], 'azure': ['azure.microsoft.com', 'learn.microsoft.com'],
+    'go': ['go.dev', 'golang.org'], 'golang': ['go.dev', 'golang.org'], 'ruby': ['ruby-lang.org'],
+    'sqlite': ['sqlite.org'], 'django': ['djangoproject.com', 'docs.djangoproject.com'],
+    'postgresql': ['postgresql.org'], 'postgres': ['postgresql.org'],
+}
+FACT_QUERY = re.compile(r'olympic|world cup|medal|tournament|census|landmark|biograph|\bpeople\b|\bperson\b|nobel|award|namesake|birth year|\bborn\b|founded|opened|bridge|tower|museum|telescope|observatory|river|pyramid|statue', re.I)
+INDIRECT_QUERY = re.compile(r'namesake|laureate|birth year|named after|\bwho (?:was|is|designed|founded|built)|architect who', re.I)
+JUNK_EXTENSIONS = {'.xlsx', '.xls', '.docx', '.pptx', '.odt', '.ods', '.odp', '.zip', '.7z', '.rar', '.tar', '.gz',
+                   '.bin', '.exe', '.dll', '.dmg', '.iso', '.apk', '.png', '.jpg', '.jpeg', '.gif', '.webp',
+                   '.tif', '.tiff', '.heic', '.mp4', '.mov', '.avi', '.mp3', '.wav', '.m4a'}
 GENERIC = {'review', 'launch', 'production', 'paid', 'plan', 'the', 'a', 'an', 'for', 'of', 'and'}
 INTENTS = (
     (r'\b\d+\s+(?:U\.\s?S\.|F\.\s?[23]d|F\.\s?4th|S\.\s?Ct\.)|\bv\.\s',
@@ -53,11 +65,72 @@ def plan(query, role=None):
     if role:
         topic = ROLE_TOPICS.get(role.lower(), role)
         product = ' '.join(w for w in query.split() if w.lower() not in GENERIC) or query
-        return [(query, []), (f'{product} {topic}', [])]
+        domains = _vendor_domains(query)
+        return [(query, domains), (f'{product} {topic}', domains)]
+    vendor_domains = _vendor_domains(query)
     for pattern, domains, suffix in INTENTS:
         if re.search(pattern, query, re.I):
-            return [(query, []), (query + suffix, domains)]
+            return [(query, vendor_domains), (query + suffix, domains or vendor_domains)]
+    if vendor_domains:
+        return [(query, vendor_domains), (query + ' official documentation', vendor_domains)]
     return [(query, []), (f'{query} official documentation', [])]
+
+
+def _vendor_domains(query):
+    lowered = query.lower()
+    found = []
+    for name, domains in VENDOR_DOMAINS.items():
+        if re.search(r'(?<!\w)' + re.escape(name) + r'(?!\w)', lowered):
+            found.extend(domains)
+    return list(dict.fromkeys(found))
+
+
+def clean_candidate_url(url):
+    if not isinstance(url, str): return None
+    url, _ = urldefrag(url.strip())
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in {'http', 'https'} or not parsed.hostname or any(ch.isspace() for ch in url):
+        return None
+    if Path(parsed.path).suffix.lower() in JUNK_EXTENSIONS:
+        return None
+    host = (parsed.hostname or '').lower()
+    path = parsed.path.lower()
+    if host.endswith('wikipedia.org'):
+        if re.search(r'/wiki/(?:talk|user|user_talk|history):', path) or re.search(r'(?:^|/)wiki/(?:special:|talk:|user:)', path):
+            return None
+        params = parsed.query.lower()
+        if 'oldid=' in params or 'action=raw' in params or 'action=history' in params:
+            return None
+        if path.endswith('/history') or '/history/' in path:
+            return None
+    return url
+
+
+async def wikipedia_search(query, client, limit=3):
+    response = await client.get('https://en.wikipedia.org/w/api.php', params={
+        'action': 'query', 'list': 'search', 'srsearch': query, 'format': 'json', 'srlimit': limit,
+    }, timeout=4)
+    response.raise_for_status()
+    hits = response.json().get('query', {}).get('search', [])
+    items = []
+    for hit in hits[:limit]:
+        title = hit.get('title') or ''
+        if not title: continue
+        items.append({'url': 'https://en.wikipedia.org/wiki/' + quote(title.replace(' ', '_')),
+                      'title': title, 'snippet': re.sub('<[^>]+>', ' ', hit.get('snippet', ''))})
+    return items
+
+
+def _answer_names(answer, query):
+    query_words = {x.lower() for x in re.findall(r'[A-Za-z][A-Za-z0-9-]*', query)}
+    common = {'the', 'a', 'an', 'in', 'on', 'at', 'of', 'for', 'and', 'or', 'was', 'is', 'are', 'who', 'which', 'known', 'named', 'after', 'born', 'year', 'according', 'source'}
+    names = []
+    for match in re.finditer(r'\b[A-Z][a-z]+(?:[- ][A-Z][a-z]+){0,4}\b', answer or ''):
+        name = match.group(0).strip()
+        words = name.lower().split()
+        if all(w in common or w in query_words for w in words): continue
+        if name not in names: names.append(name)
+    return names[:2]
 
 
 def parse_site(html, base):
@@ -73,8 +146,8 @@ def parse_site(html, base):
     return items
 
 
-async def tavily(query, domains=None, client=None):
-    key = json.dumps(['v2', query, domains or []])
+async def tavily(query, domains=None, client=None, include_answer=False):
+    key = json.dumps(['v3', query, domains or [], include_answer])
     cached = _get(key)
     if cached is not None:
         log.info(json.dumps({'event': 'search_cache_hit', 'query': query}))
@@ -83,7 +156,7 @@ async def tavily(query, domains=None, client=None):
     if not api_key:
         return []
     body = {'api_key': api_key, 'query': query[:390], 'search_depth': 'basic', 'max_results': 10,
-            'include_answer': False}
+            'include_answer': include_answer}
     if domains:
         body['include_domains'] = domains
     own = client is None
@@ -91,7 +164,10 @@ async def tavily(query, domains=None, client=None):
     try:
         response = await client.post('https://api.tavily.com/search', json=body, timeout=5)
         response.raise_for_status()
-        items = [{**i, 'snippet': i.get('content') or ''} for i in response.json().get('results', [])[:10]]
+        data = response.json()
+        items = [{**i, 'snippet': i.get('content') or ''} for i in data.get('results', [])[:10]]
+        if include_answer and items:
+            items[0]['_answer'] = data.get('answer') or ''
         if items:
             _put(key, items)
         return items
@@ -120,25 +196,56 @@ async def site_search(base, query, client=None):
 
 async def search(query, role=None, source=None, client=None):
     queries = plan(query, role)
+    indirect = bool(INDIRECT_QUERY.search(query))
     if source and source.get('search_url'):
         if not role:
             queries = queries[:1]
         jobs = [site_search(source['search_url'], q, client) for q, _ in queries]
     else:
-        jobs = [tavily(q, domains, client) for q, domains in queries]
-    groups = [g if isinstance(g, list) else [] for g in await asyncio.gather(*jobs, return_exceptions=True)]
+        jobs = [tavily(q, domains, client, include_answer=(indirect and index == 0)) for index, (q, domains) in enumerate(queries)]
+    extra_jobs = []
+    if client and FACT_QUERY.search(query):
+        extra_jobs.append(asyncio.create_task(wikipedia_search(query, client, 3)))
+    raw_groups = await asyncio.gather(*jobs, return_exceptions=True)
+    groups = [g if isinstance(g, list) else [] for g in raw_groups]
+    if extra_jobs:
+        wiki_groups = await asyncio.gather(*extra_jobs, return_exceptions=True)
+        groups.extend(g if isinstance(g, list) else [] for g in wiki_groups)
+    answer = ''
+    if indirect and not source:
+        answer = next((item.get('_answer', '') for group in groups for item in group if item.get('_answer')), '')
+        names = _answer_names(answer, query)
+        if client and names:
+            name_groups = await asyncio.gather(*(wikipedia_search(name, client, 1) for name in names), return_exceptions=True)
+            groups.extend(g if isinstance(g, list) else [] for g in name_groups)
     if len(groups) > 1:
         groups[1] = [{**item, 'targeted': True} for item in groups[1]]
-    rfc = re.search(r'\brfc\s?(\d{3,5})\b', query, re.I)
-    if rfc and not source:
-        groups.insert(0, [{'url': f'https://www.rfc-editor.org/rfc/rfc{rfc.group(1)}.html',
-                           'title': f'RFC {rfc.group(1)}', 'snippet': '', 'targeted': True}])
+    rfc = re.search(r'\brfc\s?(\d{1,6})\b', query, re.I)
+    citation = re.search(r'\b(\d{1,4})\s+U\.?\s?S\.?\s+(\d{1,4})\b', query, re.I)
+    canonical = []
+    if rfc:
+        number = rfc.group(1)
+        canonical = [
+            {'url': f'https://www.rfc-editor.org/rfc/rfc{number}.html', 'title': f'RFC {number}', 'snippet': '', 'targeted': True, 'canonical_priority': 0},
+            {'url': f'https://datatracker.ietf.org/doc/html/rfc{number}', 'title': f'RFC {number}', 'snippet': '', 'targeted': True, 'canonical_priority': 1},
+        ]
+    elif citation:
+        volume, page = citation.groups()
+        canonical = [
+            {'url': f'https://supreme.justia.com/cases/federal/us/{volume}/{page}/', 'title': f'{volume} U.S. {page}', 'snippet': '', 'targeted': True, 'canonical_priority': 0},
+            {'url': f'https://www.law.cornell.edu/supremecourt/text/{volume}/{page}', 'title': f'{volume} U.S. {page}', 'snippet': '', 'targeted': True, 'canonical_priority': 1},
+        ]
+    groups.insert(0, canonical)
     merged = {}
     # Interleave so targeted results are never cut off behind the first ten.
     for row in zip_longest(*groups):
         for item in row:
-            if item and item.get('url'):
-                previous = merged.get(item['url'])
-                merged[item['url']] = {**item, **(previous or {}),
-                                       'targeted': bool(item.get('targeted') or (previous or {}).get('targeted'))}
+            if item and item.get('url') and not item.get('_meta'):
+                url = clean_candidate_url(item['url'])
+                if not url: continue
+                previous = merged.get(url)
+                row = {k: v for k, v in item.items() if k != '_answer'}
+                merged[url] = {**row, 'url': url, **(previous or {}),
+                               'canonical_priority': min(x for x in (item.get('canonical_priority'), (previous or {}).get('canonical_priority')) if x is not None) if item.get('canonical_priority') is not None or (previous or {}).get('canonical_priority') is not None else None,
+                               'targeted': bool(item.get('targeted') or (previous or {}).get('targeted'))}
     return list(merged.values())

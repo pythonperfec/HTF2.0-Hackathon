@@ -1,7 +1,7 @@
 import asyncio, hashlib, json, logging, os, re, sys, time
 from threading import RLock
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse, urlsplit, urlunsplit
 import uvicorn
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse, Response
@@ -13,8 +13,11 @@ from slice import parse_page
 from rank import rank_pages, rank_slices, trust_reason
 from search import ROLE_TOPICS
 import rerank as local_reranker
+from rerank import SerialReranker
 from clean import INJECTION
 import httpx
+from selectolax.lexbor import LexborHTMLParser
+from search import clean_candidate_url
 
 logging.basicConfig(level=logging.INFO)
 log=logging.getLogger('agent-search')
@@ -36,6 +39,7 @@ class Cache:
     def clear(self):
         with self.lock:self.data.clear()
 cache=Cache()
+rerank_queue=SerialReranker()
 
 def _page_from_text(text,warnings=None):
     page=parse_page(text)
@@ -46,6 +50,49 @@ def _page_from_text(text,warnings=None):
                          'tokens':sum(s.get('tokens',0) for s in page['slices']),'content':'\n'.join(s['content'] for s in page['slices']),
                          'date':page.get('date'),'warnings':[]}]
     return page
+
+def _without_fragment(url):
+    parts=urlsplit(url)
+    return urlunsplit((parts.scheme,parts.netloc,parts.path,parts.query,''))
+
+def _same_site(left,right):
+    def host(url): return (urlparse(url).hostname or '').lower().removeprefix('www.')
+    return host(left)==host(right)
+
+def _canonical_url(text,url):
+    try:
+        node=LexborHTMLParser(text).css_first('link[rel~="canonical"][href]')
+        target=clean_candidate_url(urljoin(url,node.attributes.get('href',''))) if node else None
+        return target if target and _same_site(url,target) else None
+    except Exception:
+        return None
+
+def _language(text,url=''):
+    try:
+        node=LexborHTMLParser(text).css_first('html[lang]')
+        value=(node.attributes.get('lang') or '').strip() if node else ''
+        if value: return value
+        host=(urlparse(url).hostname or '').lower()
+        if host.endswith('wikipedia.org') and host.split('.')[0] not in ('www','en'):
+            return host.split('.')[0]
+        return ''
+    except Exception:
+        return ''
+
+def _dedupe_pages(pages):
+    kept=[]; canonicals=set(); texts=set()
+    for page in pages:
+        canonical=page.get('canonical')
+        page_url=page.get('url')
+        body=page.get('text') or ''
+        body_key=' '.join(body.split()) if body else None
+        if (canonical and canonical in canonicals) or (page_url and page_url in canonicals) or (body_key is not None and body_key in texts):
+            continue
+        if canonical: canonicals.add(canonical)
+        if page_url: canonicals.add(page_url)
+        if body_key is not None: texts.add(body_key)
+        kept.append(page)
+    return kept
 
 async def tavily_extract(url,client=None):
     key=os.getenv('TAVILY_API_KEY')
@@ -132,6 +179,13 @@ async def preload_model():
 
 def rerank_slices(query,slices):
     return local_reranker.rerank(query,slices)
+
+async def rerank_cached(url,query,slices,timeout=6):
+    try:
+        return await rerank_queue.order(url,query,slices,rerank_slices,timeout)
+    except Exception as error:
+        log.info('reranker skipped url=%s reason=%s',url,type(error).__name__)
+        return list(slices)
 @app.middleware('http')
 async def jsonl_log(request,call_next):
     body=await request.body(); response=await call_next(request); chunks=[]
@@ -153,7 +207,11 @@ async def find(req:FindRequest):
         t=time.monotonic()
         async with httpx.AsyncClient(follow_redirects=False) as client:
             nonlocal candidates
-            candidates=await search(req.query,req.role,req.source,client)
+            raw_candidates=await search(req.query,req.role,req.source,client)
+            candidates=[]
+            for item in raw_candidates:
+                url=clean_candidate_url(item.get('url'))
+                if url: candidates.append({**item,'url':url})
             times['search']=time.monotonic()-t
             t=time.monotonic()
             sem=asyncio.Semaphore(10)
@@ -161,7 +219,7 @@ async def find(req:FindRequest):
                 async with sem:
                     try:
                         loaded=await fetch(item['url'],req.account,client,timeout=min(5,max(.1,deadline-time.monotonic())),parse_pdf=False)
-                        if loaded['status']<200 or loaded['status']>=400:
+                        if loaded['status']<200 or loaded['status']>=300:
                             if is_public_url(item['url']) and os.getenv('TAVILY_API_KEY'):
                                 try:
                                     ext=await client.post('https://api.tavily.com/extract',json={'api_key':os.getenv('TAVILY_API_KEY'),'urls':[item['url']]},timeout=2)
@@ -171,10 +229,12 @@ async def find(req:FindRequest):
                             return {**item,'slices':[],'text':item.get('snippet',''),'usable':False,'date':item.get('date')}
                         if 'pdf' in loaded.get('content_type','').lower() or loaded.get('content',b'').startswith(b'%PDF'):
                             cache.put(item['url'],req.account,{'raw':loaded})
-                            return {**item,'slices':[],'text':item.get('snippet',''),'pdf':loaded['content'],'usable':True,'date':item.get('date')}
+                            return {**item,'slices':[],'text':item.get('snippet',''),'pdf':loaded['content'],'usable':True,'date':item.get('date'),'language':''}
                         page=await asyncio.to_thread(_page_from_text,loaded.get('text',''),loaded.get('warnings',[]))
                         cache.put(item['url'],req.account,page)
-                        return {**item,'slices':page['slices'],'text':' '.join(s['content'] for s in page['slices'])[:100000], 'usable':bool(page['slices']), 'date':page.get('date') or item.get('date')}
+                        canonical=_canonical_url(loaded.get('text',''),item['url'])
+                        if canonical: cache.put(canonical,req.account,page)
+                        return {**item,'source_url':item['url'],'url':canonical or item['url'],'slices':page['slices'],'text':page.get('text') or '', 'usable':bool(page['slices']), 'date':page.get('date') or item.get('date'), 'canonical':canonical, 'language':_language(loaded.get('text',''),item['url'])}
                     except Exception:
                         return {**item,'slices':[],'text':item.get('snippet',''),'usable':False,'date':item.get('date')}
             deadline=started+11.5
@@ -184,10 +244,29 @@ async def find(req:FindRequest):
             for task in pending: task.cancel()
             times['fetch']=time.monotonic()-t
             for item in candidates[:12]:
-                if not any(p.get('url')==item.get('url') for p in loaded): loaded.append({**item,'slices':[],'text':item.get('snippet',''),'usable':False,'date':item.get('date')})
+                if not any(p.get('source_url',p.get('url'))==item.get('url') for p in loaded): loaded.append({**item,'slices':[],'text':item.get('snippet',''),'usable':False,'date':item.get('date')})
+            loaded=_dedupe_pages(loaded)
             t=time.monotonic()
             role_topic=ROLE_TOPICS.get((req.role or '').lower(),req.role)
             ranked=await asyncio.to_thread(rank_pages,loaded,req.query,role_topic)
+            remaining=max(0.0,deadline-time.monotonic())
+            rerank_items=[]
+            for page in ranked[:15]:
+                best=page.get('slices') or []
+                best_slice=rank_slices(best,req.query,role_topic)[0] if best else None
+                best_text=best_slice.get('content','') if best_slice else page.get('snippet','')
+                rerank_items.append({'slice_id':page['url'],'kind':'section','title':page.get('title') or '',
+                                     'content':((page.get('title') or '')+'\n'+best_text)[:2200], 'tokens':min(550,len(best_text)//4)})
+            if len(rerank_items)>1 and remaining>0.05:
+                reranked=await rerank_cached([page['url'] for page in ranked[:15]],req.query+' '+(role_topic or ''),rerank_items,min(6,remaining))
+                order={item['slice_id']:index for index,item in enumerate(reranked)}
+                ranked=sorted(ranked,key=lambda page:order.get(page['url'],len(order)))
+            elif len(rerank_items)>1:
+                log.info('reranker skipped path=/find reason=deadline')
+            else:
+                log.info('reranker skipped path=/find reason=too_few_candidates')
+            ranked=sorted(ranked,key=lambda page:(page.get('canonical_priority') is None,
+                                                    page.get('canonical_priority',99)))
             times['rank']=time.monotonic()-t
             return ranked
     try:
@@ -221,7 +300,7 @@ async def inspect(req:InspectRequest):
     ranking_query=' '.join(x for x in (req.query,role_topic) if x)
     keyword_order=rank_slices(page['slices'],req.query,role_topic)
     try:
-        slices=await asyncio.wait_for(asyncio.to_thread(rerank_slices,ranking_query,keyword_order),timeout=6)
+        slices=await rerank_cached(req.url,ranking_query,keyword_order,6)
     except Exception:
         slices=keyword_order
     boilerplate={'explore prizes and laureates','share this','related','related articles','you might also like','bibliography','references','citations','further reading','external links'}

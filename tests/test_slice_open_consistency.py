@@ -70,7 +70,7 @@ def test_script_style_removal_does_not_warn():
 
 def test_inspect_uses_mocked_reranker_in_worker(monkeypatch):
     server.cache.clear(); monkeypatch.setattr(server,'FIXTURE_MODE',False)
-    html='<h2>Alpha</h2><p>alpha details.</p><h2>Beta</h2><p>beta details.</p>'
+    html='<h2>Alpha</h2><p>'+('alpha details. ' * 150)+'</p><h2>Beta</h2><p>beta details.</p>'
     async def fake_fetch(url,account=None,client=None,timeout=15,parse_pdf=False):
         return {'status':200,'url':url,'text':html,'content':html.encode(),'content_type':'text/html','warnings':[]}
     monkeypatch.setattr(server,'fetch',fake_fetch)

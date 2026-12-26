@@ -9,7 +9,8 @@ def test_eight_slow_pages_are_parallel(monkeypatch):
     async def fake_search(*a): return [{'url':f'https://public{i}.test','title':'t','snippet':'body'} for i in range(8)]
     async def fake_fetch(url,*a,**kw):
         await asyncio.sleep(3)
-        return {'status':200,'url':url,'text':'body topic','content':b'body','content_type':'text/html','warnings':[]}
+        value=url.rsplit('/',1)[-1]
+        return {'status':200,'url':url,'text':f'body topic {value}','content':b'body','content_type':'text/html','warnings':[]}
     monkeypatch.setattr(server,'search',fake_search); monkeypatch.setattr(server,'fetch',fake_fetch)
     monkeypatch.setattr(server,'FIXTURE_MODE',False)
     start=time.monotonic(); out=asyncio.run(server.find(request()))

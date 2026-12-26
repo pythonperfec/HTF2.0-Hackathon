@@ -27,7 +27,7 @@ def test_plain_and_markdown_have_slices_and_table_lines():
 
 def test_targeted_results_survive_first_ten(monkeypatch):
     calls=0
-    async def fake_tavily(query,domains=None,client=None):
+    async def fake_tavily(query,domains=None,client=None,include_answer=False):
         nonlocal calls
         calls+=1
         if calls==1:return [{'url':f'https://first.test/{i}','title':str(i)} for i in range(10)]

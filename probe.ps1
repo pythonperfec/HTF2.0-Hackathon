@@ -4,6 +4,10 @@ function Post($p, $b) {
   Invoke-RestMethod "$base$p" -Method Post -ContentType "application/json" -Body ($b | ConvertTo-Json -Depth 5)
 }
 $tests = @(
+  @("IANA HTTP status code registry Teapot Conflict Gone reference", $null),
+  @("biography birth year of the architect who designed the Sydney Opera House", $null),
+  @("1996 Atlanta Summer Olympics overall medal table Italy", $null),
+  @("newest Rust stable release as of April 1 2025 official Rust blog", $null),
   @("Nike FY2023 Form 10-K consolidated balance sheets inventories", $null),
   @("Marbury v. Madison 5 U.S. 137 majority opinion judicial review", $null),
   @("2008 Beijing Summer Olympics medal table Germany", $null),

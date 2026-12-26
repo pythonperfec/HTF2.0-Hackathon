@@ -11,12 +11,20 @@ HIGH = ('courtlistener.com', 'justia.com', 'law.cornell.edu', 'iso.org', 'rfc-ed
 ENCYCLOPEDIA = ('wikipedia.org', 'britannica.com')
 LOW = ('medium.com', 'reddit.com', 'quora.com', 'blogspot.com', 'wordpress.com', 'substack.com',
        'linkedin.com', 'dev.to', 'velog.io', 'github.io', 'facebook.com', 'youtube.com')
+VENDOR_DOMAINS = {
+    'aws': ('aws.amazon.com',), 'amazon': ('aws.amazon.com',), 'google cloud': ('cloud.google.com',),
+    'cloudflare': ('cloudflare.com',), 'azure': ('azure.microsoft.com', 'learn.microsoft.com', 'microsoft.com'),
+    'go': ('go.dev', 'golang.org'), 'golang': ('go.dev', 'golang.org'), 'ruby': ('ruby-lang.org',),
+    'sqlite': ('sqlite.org',), 'django': ('djangoproject.com', 'docs.djangoproject.com'),
+    'postgresql': ('postgresql.org',), 'postgres': ('postgresql.org',),
+}
 NAVIGATION = {'home', 'topics', 'menu', 'navigation', 'search', 'about', 'contact', 'contents',
               'see also', 'references', 'external links', 'related', 'explore prizes and laureates',
               'share this', 'related articles', 'you might also like', 'bibliography', 'citations',
               'further reading'}
 TABLE_WORDS = {'table', 'balance', 'sheet', 'total', 'row', 'registry', 'medal', 'standing', 'population',
                'census', 'inventory', 'asset', 'goodwill', 'pricing', 'limit'}
+ENGLISH_MARKERS = {'the', 'is', 'are', 'was', 'were', 'what', 'who', 'which', 'for', 'from', 'with', 'and', 'of', 'in', 'to', 'as', 'when', 'where', 'how'}
 
 
 def _stem(word):
@@ -45,6 +53,9 @@ def _on(host, domains):
 
 def domain_trust(url, query=''):
     host = (urlparse(url).hostname or '').lower().removeprefix('www.')
+    query_lower = query.lower()
+    if any(name in query_lower and _on(host, domains) for name, domains in VENDOR_DOMAINS.items()):
+        return 0.95
     if _on(host, LOW) or host.startswith(('blog.', 'forum.', 'forums.')):
         return 0.3
     if host.endswith(('.gov', '.mil')) or _on(host, HIGH):
@@ -93,6 +104,7 @@ def _filing_score(query, start):
 
 def rank_pages(pages, query, role=None):
     wanted, role_terms = set(terms(query)), set(terms(role or ''))
+    english_query = bool(ENGLISH_MARKERS & set(re.findall(r'[a-z]+', query.lower())))
     periods = set(re.findall(r'(?:19|20)\d{2}|\d+\.\d+(?:\.\d+)?', query))
     for page in pages:
         slices = page.get('slices') or []
@@ -102,7 +114,7 @@ def rank_pages(pages, query, role=None):
         best = max((_coverage(wanted, s['title'] + ' ' + s['content']) for s in slices[:600]),
                    default=_coverage(wanted, page.get('text', '')))
         trust = domain_trust(url, query)
-        value = 4 * best + 3 * _coverage(wanted, label) + 5 * trust
+        value = 4 * best + 3 * _coverage(wanted, label) + 3 * trust
         value += 2 * float(page.get('score') or 0) + (1 if page.get('targeted') else 0)
         if periods:
             value += 2 * sum(p in label or p in start for p in periods) / len(periods)
@@ -111,6 +123,14 @@ def rank_pages(pages, query, role=None):
         value += _filing_score(query, re.sub(r'\s+', ' ', start))
         if page.get('usable') is False:
             value -= 6
+        subject = re.search(r'\b([A-Z][A-Za-z-]+)\b', query)
+        if subject:
+            subject_text = ' '.join((url, title, start)).lower()
+            if subject.group(1).lower() not in subject_text:
+                value -= 12
+        language = (page.get('language') or '').lower().replace('_', '-')
+        if english_query and language and not (language == 'en' or language.startswith('en-')):
+            value -= 4
         page.update(trust=trust, rank_score=value, why=trust_reason(url, query))
     return sorted(pages, key=lambda p: p['rank_score'], reverse=True)
 
