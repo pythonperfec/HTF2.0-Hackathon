@@ -21,3 +21,12 @@ Status: probe-driven improvements implemented; full pytest suite passes
 
 ## Next step
 - Review probe output from a human-run live check. Do not run practice or final mode.
+
+
+## Latest ranking changes
+- Added general page-level signals for release histories, first-hand measurement evidence, matching court party names, requested financial table rows, and role-specific vendor documentation.
+- Role-based test-site reranking now receives the query plus role and the full passage, with model order used without keyword blending. Second-hop discovery now annotates and evaluates up to three named candidates against explicit birthplace clues.
+- Added invented regression fixtures for each preference and for full-passage reranking.
+
+## Latest test output
+- `.\.venv\Scripts\python.exe -m pytest -q --tb=short` ? `91 passed, 2 warnings in 23.86s`.

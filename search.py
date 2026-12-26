@@ -6,7 +6,7 @@ import re
 import time
 from itertools import zip_longest
 from pathlib import Path
-from urllib.parse import quote, urldefrag, urljoin, urlparse
+from urllib.parse import parse_qs, quote, unquote, urldefrag, urljoin, urlparse, urlunparse
 
 import httpx
 from selectolax.lexbor import LexborHTMLParser
@@ -28,6 +28,7 @@ INDIRECT_QUERY = re.compile(r'namesake|laureate|birth year|named after|\bwho (?:
 JUNK_EXTENSIONS = {'.xlsx', '.xls', '.docx', '.pptx', '.odt', '.ods', '.odp', '.zip', '.7z', '.rar', '.tar', '.gz',
                    '.bin', '.exe', '.dll', '.dmg', '.iso', '.apk', '.png', '.jpg', '.jpeg', '.gif', '.webp',
                    '.tif', '.tiff', '.heic', '.mp4', '.mov', '.avi', '.mp3', '.wav', '.m4a'}
+DROP_DOMAINS = ('youtube.com', 'facebook.com', 'instagram.com', 'tiktok.com', 'x.com', 'pinterest.com', 'sporcle.com')
 GENERIC = {'review', 'launch', 'production', 'paid', 'plan', 'the', 'a', 'an', 'for', 'of', 'and'}
 INTENTS = (
     (r'\b\d+\s+(?:U\.\s?S\.|F\.\s?[23]d|F\.\s?4th|S\.\s?Ct\.)|\bv\.\s',
@@ -91,9 +92,23 @@ def clean_candidate_url(url):
     parsed = urlparse(url)
     if parsed.scheme.lower() not in {'http', 'https'} or not parsed.hostname or any(ch.isspace() for ch in url):
         return None
+    if parsed.hostname.lower() in {'www.sec.gov', 'sec.gov'} and parsed.path.rstrip('/').lower() == '/ix':
+        docs = parse_qs(parsed.query).get('doc', [])
+        document = unquote(docs[0]) if docs else ''
+        if not document.startswith('/Archives/') or '..' in document.split('/') or '\\' in document:
+            return None
+        url = 'https://www.sec.gov' + document
+        parsed = urlparse(url)
     if Path(parsed.path).suffix.lower() in JUNK_EXTENSIONS:
         return None
     host = (parsed.hostname or '').lower()
+    if any(host == domain or host.endswith('.' + domain) for domain in DROP_DOMAINS):
+        return None
+    if host.endswith('wikipedia.org'):
+        match = re.match(r'^/api/rest_v1/page/html/(.+)$', parsed.path, re.I)
+        if match:
+            url = urlunparse((parsed.scheme, parsed.netloc, '/wiki/' + match.group(1), parsed.query, '', ''))
+            parsed = urlparse(url)
     path = parsed.path.lower()
     if host.endswith('wikipedia.org'):
         if re.search(r'/wiki/(?:talk|user|user_talk|history):', path) or re.search(r'(?:^|/)wiki/(?:special:|talk:|user:)', path):
@@ -104,6 +119,51 @@ def clean_candidate_url(url):
         if path.endswith('/history') or '/history/' in path:
             return None
     return url
+
+
+def _site_copy_key(url):
+    parsed=urlparse(url)
+    host=re.sub(r'^www(?:2|3)?\.', '', (parsed.hostname or '').lower())
+    parts=[part for part in parsed.path.split('/') if part and part.lower()!='draft']
+    path='/'+'/'.join(parts) if parts else '/'
+    return host,path,parsed.query
+
+
+def _archive_target(url):
+    parsed=urlparse(url)
+    if parsed.hostname!='web.archive.org': return None
+    match=re.match(r'^/web/\d{4,14}(?:[a-z_]+)?/(https?://.+)$',unquote(parsed.path),re.I)
+    return clean_candidate_url(match.group(1)) if match else None
+
+
+def _copy_penalty(url):
+    parsed=urlparse(url)
+    host=(parsed.hostname or '').lower()
+    return int(host.startswith(('www2.','www3.'))) + int(bool(re.search(r'/draft(?:/|$)',parsed.path,re.I))) + int(host=='web.archive.org')
+
+
+def select_candidates(items):
+    candidates=[]
+    for item in items:
+        url=clean_candidate_url(item.get('url'))
+        if url: candidates.append({**item,'url':url})
+    live_keys={_site_copy_key(item['url']) for item in candidates if not _archive_target(item['url'])}
+    candidates=[item for item in candidates if not (_archive_target(item['url']) and _site_copy_key(_archive_target(item['url'])) in live_keys)]
+    grouped={}; order=[]
+    for item in candidates:
+        key=_site_copy_key(item['url'])
+        if key not in grouped:
+            grouped[key]=item; order.append(key); continue
+        old=grouped[key]
+        if _copy_penalty(item['url']) < _copy_penalty(old['url']):
+            chosen={**old,**item}
+        else:
+            chosen={**item,**old}
+        priorities=[value for value in (old.get('canonical_priority'),item.get('canonical_priority')) if value is not None]
+        if priorities: chosen['canonical_priority']=min(priorities)
+        chosen['targeted']=bool(old.get('targeted') or item.get('targeted'))
+        grouped[key]=chosen
+    return [grouped[key] for key in order]
 
 
 async def wikipedia_search(query, client, limit=3):
@@ -122,15 +182,26 @@ async def wikipedia_search(query, client, limit=3):
 
 
 def _answer_names(answer, query):
-    query_words = {x.lower() for x in re.findall(r'[A-Za-z][A-Za-z0-9-]*', query)}
+    query_words = {x.lower() for x in re.findall(r"[^\W\d_]+", query, re.UNICODE)}
     common = {'the', 'a', 'an', 'in', 'on', 'at', 'of', 'for', 'and', 'or', 'was', 'is', 'are', 'who', 'which', 'known', 'named', 'after', 'born', 'year', 'according', 'source'}
-    names = []
-    for match in re.finditer(r'\b[A-Z][a-z]+(?:[- ][A-Z][a-z]+){0,4}\b', answer or ''):
-        name = match.group(0).strip()
+    tokens = re.finditer(r"[^\W\d_][^\W\d.'-]*", answer or '', re.UNICODE)
+    names, group = [], []
+    def flush():
+        if not group:
+            return
+        name = ' '.join(group).strip()
         words = name.lower().split()
-        if all(w in common or w in query_words for w in words): continue
-        if name not in names: names.append(name)
-    return names[:2]
+        if len(words) > 1 and not all(word in common or word in query_words for word in words) and name not in names:
+            names.append(name)
+        group.clear()
+    for token in tokens:
+        word = token.group(0)
+        if word[0].isupper():
+            group.append(word)
+        else:
+            flush()
+    flush()
+    return names[:3]
 
 
 def parse_site(html, base):
@@ -217,7 +288,9 @@ async def search(query, role=None, source=None, client=None):
         names = _answer_names(answer, query)
         if client and names:
             name_groups = await asyncio.gather(*(wikipedia_search(name, client, 1) for name in names), return_exceptions=True)
-            groups.extend(g if isinstance(g, list) else [] for g in name_groups)
+            for name, group in zip(names, name_groups):
+                if isinstance(group, list):
+                    groups.append([{**item, 'second_hop_name': name} for item in group])
     if len(groups) > 1:
         groups[1] = [{**item, 'targeted': True} for item in groups[1]]
     rfc = re.search(r'\brfc\s?(\d{1,6})\b', query, re.I)
@@ -247,5 +320,6 @@ async def search(query, role=None, source=None, client=None):
                 row = {k: v for k, v in item.items() if k != '_answer'}
                 merged[url] = {**row, 'url': url, **(previous or {}),
                                'canonical_priority': min(x for x in (item.get('canonical_priority'), (previous or {}).get('canonical_priority')) if x is not None) if item.get('canonical_priority') is not None or (previous or {}).get('canonical_priority') is not None else None,
-                               'targeted': bool(item.get('targeted') or (previous or {}).get('targeted'))}
-    return list(merged.values())
+                               'targeted': bool(item.get('targeted') or (previous or {}).get('targeted')),
+                               'second_hop_name': item.get('second_hop_name') or (previous or {}).get('second_hop_name')}
+    return select_candidates(list(merged.values()))

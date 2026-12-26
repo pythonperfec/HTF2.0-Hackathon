@@ -27,6 +27,14 @@ TABLE_WORDS = {'table', 'balance', 'sheet', 'total', 'row', 'registry', 'medal',
 ENGLISH_MARKERS = {'the', 'is', 'are', 'was', 'were', 'what', 'who', 'which', 'for', 'from', 'with', 'and', 'of', 'in', 'to', 'as', 'when', 'where', 'how'}
 DOCUMENT_TERMS = {'form', '10-k', 'annual', 'report', 'fiscal', 'year', 'corporation', 'inc', 'rfc', 'majority', 'opinion'}
 FACT_QUERY = re.compile(r'medal|tournament|census|landmark|biograph|award|nobel|olympic|world cup', re.I)
+RELEASE_QUERY = re.compile(r'\b(?:newest|latest|previous|series|as of|release history|release chronology|releases)\b', re.I)
+EVIDENCE_QUERY = re.compile(r'\b(?:real test|benchmark|measured|measurement|experiment|tested)\b', re.I)
+RELEASE_HISTORY = re.compile(r'\b(?:release history|release chronology|release timeline|release archive|releases|versions)\b', re.I)
+FIRST_HAND = re.compile(r'\b(?:i ran|we ran|i tested|we tested|i measured|we measured|our test|in our test|we benchmarked|i benchmarked)\b', re.I)
+LISTICLE = re.compile(r'\b(?:best|top\s*\d+|compared by experts|expert comparison)\b', re.I)
+ROLE_PAGE = re.compile(r'\b(?:documentation|docs|pricing|quota|quotas|limits|security|billing|plans)\b', re.I)
+ANNOUNCEMENT = re.compile(r'\b(?:announcement|announcing|news|blog|launch)\b', re.I)
+COURT_PARTIES = re.compile(r'([A-Z][\w.& -]{1,60}?)\s+v\.?\s+([A-Z][\w.& -]{1,60}?)(?=\s+(?:\d+\s+U\.?\s?S\.?|\d+\s+F\.?|\d{4})|$)', re.I)
 
 
 def _stem(word):
@@ -56,6 +64,8 @@ def _on(host, domains):
 def domain_trust(url, query=''):
     host = (urlparse(url).hostname or '').lower().removeprefix('www.')
     query_lower = query.lower()
+    if host.startswith(('community.', 'discuss.', 'forum.', 'answers.')) or _on(host, ('stackoverflow.com',)):
+        return 0.4
     if any(name in query_lower and _on(host, domains) for name, domains in VENDOR_DOMAINS.items()):
         return 0.95
     if _on(host, LOW) or host.startswith(('blog.', 'forum.', 'forums.')):
@@ -80,7 +90,7 @@ def trust_reason(url, query=''):
         return f'Encyclopedia: {host}.'
     if trust >= 0.7:
         return f'Academic site: {host}.'
-    if trust <= 0.3:
+    if trust <= 0.4:
         return f'Blog, forum or user-published site: {host}.'
     return f'Unverified site: {host}.'
 
@@ -123,15 +133,40 @@ def _filing_score(query, start):
     return value
 
 
+def _page_text(page, slices):
+    return ' '.join([page.get('text', '')] + [s.get('title', '') + ' ' + s.get('content', '') for s in slices])[:120000]
+
+
+def _court_parties(query):
+    match = COURT_PARTIES.search(query)
+    if not match:
+        return ()
+    return tuple(' '.join(terms(part)) for part in match.groups() if terms(part))
+
+
+def _requested_financial_terms(query):
+    excluded = DOCUMENT_TERMS | {'balance', 'sheet', 'statement', 'financial', 'filing', 'filings', 'sec', 'form'}
+    return {term for term in terms(query) if term not in excluded and not re.fullmatch(r'(?:19|20)\d{2}|fy\d{4}', term)}
+
+
 def rank_pages(pages, query, role=None):
     wanted, role_terms = set(terms(query)), set(terms(role or ''))
     english_query = bool(ENGLISH_MARKERS & set(re.findall(r'[a-z]+', query.lower())))
     periods = set(re.findall(r'(?:19|20)\d{2}|\d+\.\d+(?:\.\d+)?', query))
+    court_parties = _court_parties(query)
+    financial_terms = _requested_financial_terms(query) if re.search(r'10-?k|annual report|balance sheet|financial statement', query, re.I) else set()
+    release_query = bool(RELEASE_QUERY.search(query))
+    evidence_query = bool(EVIDENCE_QUERY.search(query))
+    role_kind = ('pricing|billing|cost|plan' if re.search(r'pricing|billing|cost|finance', role or '', re.I) else
+                 'quota|limit|runtime|memory' if re.search(r'quota|limit|runtime|engineering', role or '', re.I) else
+                 'security|isolation|encryption|compliance' if re.search(r'security|isolation|encryption', role or '', re.I) else '')
+    role_product_terms = set(terms(query)) - set(terms(role or '')) - DOCUMENT_TERMS - {'launch', 'release', 'production', 'review', 'latest', 'newest', 'version'}
     for page in pages:
         slices = page.get('slices') or []
         url, title = page.get('url', ''), page.get('title') or ''
         label = title + ' ' + re.sub(r'[^A-Za-z0-9.]+', ' ', url)
         start = ' '.join(s['content'] for s in slices[:12])[:8000] or page.get('text', '')
+        full_text = _page_text(page, slices)
         best = max((_coverage(wanted, s['title'] + ' ' + s['content']) for s in slices[:600]),
                    default=_coverage(wanted, page.get('text', '')))
         trust = domain_trust(url, query)
@@ -142,6 +177,46 @@ def rank_pages(pages, query, role=None):
         if role_terms:
             value += 7 * _coverage(role_terms, label + ' ' + start)
         value += _filing_score(query, re.sub(r'\s+', ' ', start))
+        if release_query:
+            release_dates = set(re.findall(r'\b(?:19|20)\d{2}(?:[-/.]\d{1,2}(?:[-/.]\d{1,2})?)?\b', full_text))
+            history = bool(RELEASE_HISTORY.search(label + ' ' + full_text[:5000]))
+            value += min(len(release_dates), 8) * 0.45 + (3.5 if history else 0)
+            if len(release_dates) <= 1 and not history:
+                value -= 2
+        if evidence_query:
+            measured = bool(FIRST_HAND.search(full_text))
+            measured |= bool(re.search(r'\b\d+(?:\.\d+)?\s*(?:ms|milliseconds?|seconds?|minutes?|hours?|days?|%|x)\b', full_text, re.I))
+            measured |= any(s.get('kind') == 'table' and re.search(r'\b(?:result|duration|latency|throughput|trial|test)\b', s.get('title', '') + ' ' + s.get('content', ''), re.I) for s in slices)
+            value += 5 if measured else 0
+            if LISTICLE.search(title + ' ' + url):
+                value -= 5
+        if court_parties:
+            normalized_title = ' '.join(terms(title))
+            if all(party in normalized_title for party in court_parties):
+                value += 12
+            else:
+                value -= 5
+        if financial_terms:
+            table_text = ' '.join(s.get('title', '') + ' ' + s.get('content', '') for s in slices if s.get('kind') == 'table')
+            row_match = bool(financial_terms & set(terms(table_text)))
+            value += 10 if row_match else -6
+        if role_kind:
+            role_text = title + ' ' + url + ' ' + full_text
+            topical = bool(re.search(role_kind, role_text, re.I))
+            exact_product = _coverage(role_product_terms, title + ' ' + url) if role_product_terms else 0
+            official = trust >= 0.9
+            if official and topical and exact_product >= 0.5:
+                value += 8
+            if ANNOUNCEMENT.search(title + ' ' + url):
+                value -= 5
+            if role_product_terms and exact_product == 0 and topical:
+                value -= 5
+        if page.get('second_hop_name'):
+            clue = re.search(r'\b(?:born in|birthplace(?: of)?|native of|from)\s+([\wÀ-ÖØ-öø-ÿ-]+(?:\s+[\wÀ-ÖØ-öø-ÿ-]+){0,2})', query, re.I)
+            if clue:
+                clue_words = set(terms(clue.group(1)))
+                matched = clue_words & set(terms(full_text))
+                value += 6 if clue_words and matched == clue_words else -9
         if page.get('usable') is False:
             value -= 6
         subject = re.search(r'\b([A-Z][A-Za-z-]+)\b', query)

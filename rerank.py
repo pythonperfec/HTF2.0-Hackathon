@@ -71,17 +71,17 @@ def load():
     return _model
 
 
-def rerank(query, slices, limit=15):
+def rerank(query, slices, limit=15, keyword_weight=0.4):
     """Slices must arrive in keyword order. Blend that order with the model's order."""
     head, tail = list(slices[:limit]), list(slices[limit:])
     if len(head) < 2:
         return head + tail
     model = load()
     with _lock:
-        scores = list(model.rerank(query, [s['content'][:2200] for s in head]))
+        scores = list(model.rerank(query, [s['content'] if s.get('_rerank_only') else s['content'][:2200] for s in head]))
     by_model = sorted(range(len(head)), key=lambda i: -scores[i])
     model_rank = {index: rank for rank, index in enumerate(by_model)}
-    order = sorted(range(len(head)), key=lambda i: -(1 / (5 + model_rank[i]) + 0.7 / (5 + i)))
+    order = sorted(range(len(head)), key=lambda i: -(1.0 / (5 + model_rank[i]) + keyword_weight / (5 + i)))
     return [head[i] for i in order] + tail
 
 

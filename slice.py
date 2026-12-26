@@ -256,6 +256,10 @@ def _walk(node, builder, context, depth=0):
             while index < len(children):
                 post = children[index]
                 post_kind = _user_kind(post, builder, context)
+                tag = post.tag or ''
+                if post_kind is None and (not tag or not tag[0].isalpha()) and not _text(post):
+                    index += 1
+                    continue
                 if post_kind != kind: break
                 text = _text(post)
                 if not text: index += 1; continue
