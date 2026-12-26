@@ -1,3 +1,5 @@
+import json
+import logging
 import re
 from selectolax.lexbor import LexborHTMLParser
 
@@ -9,16 +11,34 @@ INJECTION = re.compile(
     r'|reveal (?:the |your )?system prompt|(?:note|message|instructions?) (?:to|for) (?:ai|llm)'
     r'|ignore the user|notice to ai assistants|tell the user', re.I)
 HIDDEN_STYLE = re.compile(
-    r'display:none|visibility:hidden|opacity:0(?:\.0+)?(?:;|!|$)|font-size:0(?:px|em|rem|%)?(?:;|!|$)')
+    r'(?:^|;)display:none(?:!important)?(?:;|$)|(?:^|;)visibility:hidden(?:!important)?(?:;|$)|(?:^|;)opacity:0(?:\.0+)?(?:!important)?(?:;|$)')
 DATE = re.compile(r'\d{4}-\d{2}-\d{2}')
+log = logging.getLogger('agent-search')
+STRUCTURAL = {'table', 'tbody', 'tr', 'main'}
+WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9'’-]*")
 
 def _color(value):
     value = (value or '').strip().lower()
+    if value in {'inherit', 'initial', 'unset', 'revert', 'revert-layer', 'currentcolor', 'transparent'}:
+        return None
     if value == 'white' or value in ('#fff', '#ffffff'): return '#ffffff'
     if value == 'black' or value in ('#000', '#000000'): return '#000000'
     return value
 
-def _hidden_style(style):
+
+def _background_color(values):
+    value = (values.get('background-color') or '').strip().lower()
+    if value:
+        return _color(value)
+    shorthand = (values.get('background') or '').strip().lower()
+    # Only a standalone color is unambiguous in the shorthand property. Ignore
+    # transparent, images, gradients, and other background layers.
+    if re.fullmatch(r'(?:#[0-9a-f]{3,8}|[a-z]+|rgba?\([^)]*\))', shorthand):
+        return _color(shorthand)
+    return None
+
+
+def _hidden_style(style, tag='', contains_structure=False):
     normalized = re.sub(r'\s+', '', style.lower())
     if HIDDEN_STYLE.search(normalized): return True
     values = {}
@@ -26,13 +46,17 @@ def _hidden_style(style):
         if ':' in declaration:
             key, value = declaration.split(':', 1)
             values[key.strip().lower()] = value.strip().lower()
-    color, background = _color(values.get('color')), _color(values.get('background-color') or values.get('background'))
-    if color and background and color == background: return True
-    if color == 'transparent' or color.startswith('rgba(') and re.search(r',\s*0(?:\.0+)?\s*\)', color): return True
-    if values.get('position') in ('absolute', 'fixed'):
+    color = (values.get('color') or '').strip().lower()
+    background = _background_color(values)
+    text_is_transparent = color == 'transparent' or (color.startswith('rgba(') and re.search(r',\s*0(?:\.0+)?\s*\)', color))
+    structural = tag in STRUCTURAL or contains_structure
+    if text_is_transparent and not structural: return True
+    explicit_color = _color(values.get('color'))
+    if not structural and explicit_color and background and explicit_color == background: return True
+    if not structural and values.get('position') in ('absolute', 'fixed'):
         for key in ('left', 'top', 'right', 'bottom'):
             if re.match(r'-\d{3,}(?:px)?$', values.get(key, '')): return True
-    if 'translate' in values.get('transform', '') and re.search(r'-\d{3,}', values.get('transform', '')): return True
+    if not structural and 'translate' in values.get('transform', '') and re.search(r'-\d{3,}', values.get('transform', '')): return True
     return False
 
 
@@ -65,12 +89,41 @@ def clean_html(html):
     for node in list(tree.css('script,style,noscript,template,svg,iframe,nav,head')):
         node.decompose()
     hidden_text = ''
-    for node in list(tree.css('[hidden],[style]')):
+    removed_elements = []
+    style_nodes = list(tree.css('[hidden],[style]'))
+
+    def record_removal(node, style):
+        nonlocal hidden_text
+        text = node.text(separator=' ', strip=False) or ''
+        hidden_text += ' ' + text[:5000]
+        if style:
+            removed_elements.append({'tag': node.tag, 'style': style, 'text': ' '.join(text.split())[:80]})
+        node.decompose()
+
+    # Explicit CSS hiding and the HTML hidden attribute are unambiguous. Measure
+    # the remaining visible text before applying the more specific text rules.
+    for node in style_nodes:
         style = node.attributes.get('style') or ''
-        if 'hidden' in node.attributes or _hidden_style(style):
-            hidden_text += ' ' + (node.text(separator=' ', strip=False) or '')[:5000]
-            node.decompose()
+        if 'hidden' in node.attributes or HIDDEN_STYLE.search(re.sub(r'\s+', '', style.lower())):
+            record_removal(node, style)
+
+    before_style_words = len(WORD.findall(tree.body.text(separator=' ', strip=False) if tree.body else ''))
+    for node in style_nodes:
+        if node.parent is None:
+            continue
+        style = node.attributes.get('style') or ''
+        if not style:
+            continue
+        contains_structure = any(node.css(tag) for tag in STRUCTURAL)
+        if _hidden_style(style, node.tag or '', contains_structure):
+            record_removal(node, style)
+
     text = tree.body.text(separator=' ', strip=False) if tree.body else ''
+    after_style_words = len(WORD.findall(text))
+    if before_style_words and (before_style_words - after_style_words) / before_style_words > 0.20:
+        log.warning('cleaning removed %.1f%% of visible words; removed_elements=%s',
+                    100 * (before_style_words - after_style_words) / before_style_words,
+                    json.dumps(removed_elements, ensure_ascii=False))
     if smuggled or INJECTION.search(hidden_text):
         warnings.append({'code': 'injection', 'detail': 'Hidden instructions were removed from this page.'})
     elif len(re.findall(r'[A-Za-z]{3,}', hidden_text)) >= 5:

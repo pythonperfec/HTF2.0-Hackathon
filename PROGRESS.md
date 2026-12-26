@@ -30,3 +30,9 @@ Status: probe-driven improvements implemented; full pytest suite passes
 
 ## Latest test output
 - `.\.venv\Scripts\python.exe -m pytest -q --tb=short` ? `91 passed, 2 warnings in 23.86s`.
+
+
+## Latest cleaning and table fixes
+- Fixed hidden-style detection so inherited colors and unrelated transparent backgrounds do not hide visible text. Color and off-screen rules cannot remove structural table or main containers. Cleaning logs removed-element details if a style cleanup would remove over 20% of visible words.
+- Preserved table header cells, rowspans, linked/footnoted labels, and complete rows across table slices.
+- Full suite: `.\.venv\Scripts\python.exe -m pytest -q --tb=short` ? `96 passed, 2 warnings in 24.18s`.

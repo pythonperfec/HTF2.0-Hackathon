@@ -148,15 +148,12 @@ class Builder:
         header = min(max(1, header), len(rows) - 1)
         lines = [' | '.join(r) for r in rows]
         head = '\n'.join(lines[:header])
-        if len(head) > 700:
-            head = lines[0][:300]
         intro = '\n'.join(([caption] if caption else []) + self.recent)
         title = caption or (self.path[-1][1] if self.path else ' '.join(self.recent[-2:])) or None
         prefix = '\n'.join(x for x in (intro, head) if x)
         self.flush()
         body, size, chunks = [], len(prefix), []
         for line in lines[header:]:
-            line = line[:MAX_CHARS]
             if body and size + len(line) > 3600:
                 chunks.append(body)
                 body, size = [], len(prefix)
@@ -211,11 +208,36 @@ class Builder:
 
 
 def _rows(node):
-    for child in _children(node):
-        if child.tag == 'tr':
-            yield [_text(cell) for cell in _children(child) if cell.tag in ('td', 'th')]
-        elif child.tag in ('thead', 'tbody', 'tfoot'):
-            yield from _rows(child)
+    row_nodes = []
+
+    def collect(parent):
+        for child in _children(parent):
+            if child.tag == 'tr':
+                row_nodes.append(child)
+            elif child.tag in ('thead', 'tbody', 'tfoot'):
+                collect(child)
+
+    collect(node)
+    spans = {}
+    for row_index, row in enumerate(row_nodes):
+        values = {column: text for column, (last_row, text) in spans.items() if last_row >= row_index}
+        spans = {column: span for column, span in spans.items() if span[0] >= row_index}
+        column = 0
+        for cell in _children(row):
+            if cell.tag not in ('td', 'th'):
+                continue
+            while column in values:
+                column += 1
+            text = _text(cell)
+            values[column] = text
+            try:
+                rowspan = max(1, int(cell.attributes.get('rowspan') or '1'))
+            except ValueError:
+                rowspan = 1
+            if rowspan > 1:
+                spans[column] = (row_index + rowspan - 1, text)
+            column += 1
+        yield [values.get(index, '') for index in range(max(values, default=-1) + 1)]
 
 
 def _table(node, builder):
