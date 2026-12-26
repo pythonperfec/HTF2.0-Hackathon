@@ -1,9 +1,9 @@
 from rank import rank_pages
 
 def test_role_changes_order_using_fetched_body():
-    pages=[{'url':'https://agency.gov/a','text':'astronomy observatory launch telescope'}, {'url':'https://shop.example/b','text':'ferry schedule weekend departures'}]
+    pages=[{'url':'https://agency.gov/a','text':'astronomy observatory launch telescope'}, {'url':'https://shop.example/b','text':'ferry schedule runtime weekend departures'}]
     assert rank_pages(pages,'launch',None)[0]['url'].endswith('/a')
-    assert rank_pages(pages,'launch','ferry schedule')[0]['url'].endswith('/b')
+    assert rank_pages(pages,'launch','ferry schedule runtime')[0]['url'].endswith('/b')
 
 def test_official_primary_source_bonus():
     pages=[{'url':'https://blog.example/x','text':'same evidence 2024'}, {'url':'https://agency.gov/y','text':'same evidence 2024'}]

@@ -1,6 +1,7 @@
 import asyncio, hashlib, json, logging, os, re, sys, time
 from threading import RLock
 from typing import Any
+from urllib.parse import urlparse
 import uvicorn
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse, Response
@@ -8,8 +9,9 @@ from models import FindReply, FindRequest, InspectReply, InspectRequest, OpenRep
 from search import search
 from fetch import fetch, is_public_url
 from clean import clean_html
-from slice import slice_page
+from slice import parse_page
 from rank import rank_pages, rank_slices, trust_reason
+from search import ROLE_TOPICS
 import httpx
 
 logging.basicConfig(level=logging.INFO)
@@ -33,12 +35,9 @@ class Cache:
 cache=Cache()
 
 def _page_from_text(text,warnings=None):
-    slices,parsed_warnings=slice_page(text)
-    visible_markup=re.sub(r'<(script|style)\b.*?</\1\s*>','',text,flags=re.I|re.S).lower()
-    hidden_markup=any(mark in visible_markup for mark in (' aria-hidden=', ' hidden=', ' hidden>', 'style="display:none','style="visibility:hidden','style="opacity:0'))
-    if not hidden_markup:
-        parsed_warnings=[w for w in parsed_warnings if w.get('detail')!='Hidden or non-content markup removed.']
-    return {'html':text,'slices':slices,'warnings':list(warnings or [])+parsed_warnings}
+    page=parse_page(text)
+    page['warnings']=list(warnings or [])+page.get('warnings',[])
+    return page
 
 async def tavily_extract(url,client=None):
     key=os.getenv('TAVILY_API_KEY')
@@ -50,6 +49,11 @@ async def tavily_extract(url,client=None):
         return items[0].get('raw_content') if items else None
     finally:
         if own: await client.aclose()
+
+async def extracted_page(url,client):
+    text=await tavily_extract(url,client)
+    if not text:return None
+    return await asyncio.to_thread(_page_from_text,text,[{'code':'other','detail':'Content obtained through extraction fallback.'}])
 
 async def pdf_pages(content,timeout=14):
     from io import BytesIO
@@ -65,8 +69,8 @@ async def pdf_pages(content,timeout=14):
     return '\n'.join(texts),partial
 
 def make_fixture():
-    slices,warnings=slice_page(FIXTURE_HTML)
-    return {'html':FIXTURE_HTML,'slices':slices,'warnings':warnings}
+    page=parse_page(FIXTURE_HTML)
+    return {'html':FIXTURE_HTML,**page}
 
 def fixture_page():
     return make_fixture()['slices'][0]
@@ -80,19 +84,28 @@ async def load_page(url,account=None,client=None,timeout=15):
     else: loaded=None
     if FIXTURE_MODE and url==FIXTURE_URL:
         page=make_fixture(); cache.put(url,account,page); return page
-    if loaded is None: loaded=await fetch(url,account,client,timeout=timeout)
-    if loaded['status']<200 or loaded['status']>=400:return None
+    if loaded is None:
+        try: loaded=await fetch(url,account,client,timeout=timeout)
+        except Exception: loaded=None
+    forbidden_fallback=bool(account) or (urlparse(url).hostname or '').endswith('.sites.hack.produck.dev')
+    blocked=bool(loaded and any(w.get('code')=='blocked' for w in loaded.get('warnings',[])))
+    if loaded is None or loaded.get('status',0)<200 or loaded.get('status',0)>=300:
+        if forbidden_fallback or blocked:return None
+        fallback=await extracted_page(url,client)
+        if fallback: cache.put(url,account,fallback)
+        return fallback
     if loaded.get('content',b'').startswith(b'%PDF'):
         loaded['text'],partial=await pdf_pages(loaded['content'],min(14,timeout-1))
         if partial: loaded['warnings'].append({'code':'partial','detail':'PDF parsing stopped at the page deadline.'})
-    cleaned=await asyncio.to_thread(clean_html,loaded['text'])
-    if cleaned['login_required']: return {'html':loaded['text'],'slices':[],'warnings':cleaned['warnings'],'login_required':True}
-    page=await asyncio.to_thread(_page_from_text,loaded['text'],loaded.get('warnings',[]))
+    page=await asyncio.to_thread(_page_from_text,loaded.get('text',''),loaded.get('warnings',[]))
+    if page.get('login_required'):
+        page['html']=loaded.get('text','')
+        return page
     if not page['slices']:
-        try:
-            extracted=await tavily_extract(url,client)
-            if extracted: page=await asyncio.to_thread(_page_from_text,extracted,[{'code':'other','detail':'Content obtained through extraction fallback.'}])
-        except Exception: pass
+        if forbidden_fallback or blocked:return page
+        try: fallback=await extracted_page(url,client)
+        except Exception: fallback=None
+        if fallback: page=fallback
     if not page['slices']:
         page['warnings'].append({'code':'partial','detail':'Page yielded no usable slices.'})
     cache.put(url,account,page);return page
@@ -134,35 +147,36 @@ async def find(req:FindRequest):
                                     ext.raise_for_status(); chunks=ext.json().get('results',[])
                                     if chunks:return {**item,'text':chunks[0].get('raw_content',item.get('snippet',''))[:100000],'fallback':True}
                                 except Exception:pass
-                            return {**item,'text':item.get('snippet','')}
+                            return {**item,'slices':[],'text':item.get('snippet',''),'usable':False,'date':item.get('date')}
                         if 'pdf' in loaded.get('content_type','').lower() or loaded.get('content',b'').startswith(b'%PDF'):
                             cache.put(item['url'],req.account,{'raw':loaded})
-                            return {**item,'text':item.get('snippet',''),'pdf':loaded['content']}
-                        page=await asyncio.to_thread(_page_from_text,loaded['text'],loaded.get('warnings',[]))
+                            return {**item,'slices':[],'text':item.get('snippet',''),'pdf':loaded['content'],'usable':True,'date':item.get('date')}
+                        page=await asyncio.to_thread(_page_from_text,loaded.get('text',''),loaded.get('warnings',[]))
                         cache.put(item['url'],req.account,page)
-                        return {**item,'text':loaded['text'][:100000],'usable':bool(page['slices'])}
+                        return {**item,'slices':page['slices'],'text':' '.join(s['content'] for s in page['slices'])[:100000], 'usable':bool(page['slices']), 'date':page.get('date') or item.get('date')}
                     except Exception:
-                        return {**item,'text':item.get('snippet','')}
+                        return {**item,'slices':[],'text':item.get('snippet',''),'usable':False,'date':item.get('date')}
             deadline=started+11.5
-            tasks=[asyncio.create_task(one(i)) for i in candidates[:10]]
+            tasks=[asyncio.create_task(one(i)) for i in candidates[:12]]
             done,pending=await asyncio.wait(tasks,timeout=max(0,deadline-time.monotonic()))
             loaded=[t.result() for t in done if not t.cancelled()]
             for task in pending: task.cancel()
             times['fetch']=time.monotonic()-t
-            for item in candidates[:10]:
-                if not any(p.get('url')==item.get('url') for p in loaded): loaded.append({**item,'text':item.get('snippet','')})
+            for item in candidates[:12]:
+                if not any(p.get('url')==item.get('url') for p in loaded): loaded.append({**item,'slices':[],'text':item.get('snippet',''),'usable':False,'date':item.get('date')})
             t=time.monotonic()
-            ranked=await asyncio.to_thread(rank_pages,loaded,req.query,req.role)
+            role_topic=ROLE_TOPICS.get((req.role or '').lower(),req.role)
+            ranked=await asyncio.to_thread(rank_pages,loaded,req.query,role_topic)
             times['rank']=time.monotonic()-t
             return ranked
     try:
         ranked=await asyncio.wait_for(work(),timeout=11.5)
     except asyncio.TimeoutError:
-        ranked=rank_pages([{**item,'text':item.get('snippet','')} for item in candidates],req.query,req.role)
+        role_topic=ROLE_TOPICS.get((req.role or '').lower(),req.role)
+        ranked=rank_pages([{**item,'slices':[],'text':item.get('snippet',''),'usable':False} for item in candidates[:12]],req.query,role_topic)
     results=[]
     for p in ranked[:10]:
-        why=trust_reason(p['url'])
-        results.append(Result(url=p['url'],title=p.get('title') or p['url'],date=p.get('date'),trust=p.get('trust',.5),why=why[:300]))
+        results.append(Result(url=p['url'],title=p.get('title') or p['url'],date=p.get('date'),trust=p.get('trust',.5),why=(p.get('why') or trust_reason(p['url'],req.query))[:300]))
     log.info(json.dumps({'path':'/find','timings':times,'total':time.monotonic()-started}))
     return {'results':results}
 
@@ -174,16 +188,6 @@ async def inspect(req:InspectRequest):
     if page.get('login_required'):return {'outline':[],'warnings':page['warnings']}
     slices=rank_slices(page['slices'],req.query)[:25]
     if not slices:
-        key=os.getenv('TAVILY_API_KEY')
-        if key:
-            try:
-                async with httpx.AsyncClient() as client:
-                    ext=await client.post('https://api.tavily.com/extract',json={'api_key':key,'urls':[req.url]},timeout=5)
-                    ext.raise_for_status(); items=ext.json().get('results',[])
-                if items:
-                    slices,_=await asyncio.to_thread(slice_page,items[0].get('raw_content',''),req.query)
-                    if slices: return {'outline':[SliceOutline(**{k:s[k] for k in ('slice_id','kind','title','tokens')}) for s in slices[:25]],'warnings':[{'code':'other','detail':'Content extracted by fallback source.'}]}
-            except Exception: pass
         return {'outline':[],'warnings':[{'code':'partial','detail':'Page yielded no usable slices; extraction fallback unavailable.'}]}
     return {'outline':[SliceOutline(**{k:s[k] for k in ('slice_id','kind','title','tokens')}) for s in slices[:25]],'warnings':page['warnings']}
 

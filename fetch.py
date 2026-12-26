@@ -28,7 +28,7 @@ async def fetch(url, account=None, client=None, timeout=15, parse_pdf=False):
         for _ in range(8):
             if time.monotonic() >= deadline:
                 return {'status': 0, 'url': current, 'text': '', 'warnings': [{'code':'partial','detail':'Fetch deadline exceeded.'}]}
-            if not is_public_url(current):
+            if not await asyncio.to_thread(is_public_url, current):
                 return {'status': 0, 'url': current, 'text': '', 'warnings': [{'code':'blocked','detail':'Non-public URL blocked.'}]}
             headers = {'User-Agent': USER_AGENT}
             if account and urlparse(current).hostname == urlparse(account.get('login_url','')).hostname:
