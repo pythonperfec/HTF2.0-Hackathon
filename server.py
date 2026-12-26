@@ -79,6 +79,9 @@ def _language(text,url=''):
     except Exception:
         return ''
 
+def _page_identity(text,url):
+    return _canonical_url(text,url),_language(text,url)
+
 def _dedupe_pages(pages):
     kept=[]; canonicals=set(); texts=set()
     for page in pages:
@@ -215,13 +218,13 @@ async def find(req:FindRequest):
     if FIXTURE_MODE:
         log.info(json.dumps({'path':'/find','candidates':1,'loaded_pages':1,'failed_pages':0,'failure_reasons':[]}))
         return {'results':[{'url':FIXTURE_URL,'title':'Pine Harbor Ferry Schedule','date':None,'trust':.9,'why':'Fixture page contains matching schedule text.'}]}
-    started=time.monotonic(); times={'search':0,'fetch':0,'parse':0,'rank':0}; candidates=[]; failure_reasons={}; successful_pages=0
+    started=time.monotonic(); times={'search':0,'fetch':0,'parse':0,'rank':0}; candidates=[]; loaded=[]; failure_reasons={}; successful_pages=0
     async def work():
-        nonlocal candidates, successful_pages
+        nonlocal candidates, loaded, successful_pages
         t=time.monotonic()
         async with httpx.AsyncClient(follow_redirects=False) as client:
             raw_candidates=await search(req.query,req.role,req.source,client)
-            candidates=select_candidates(raw_candidates)
+            candidates=await asyncio.to_thread(select_candidates,raw_candidates)
             times['search']=time.monotonic()-t
             t=time.monotonic()
             sem=asyncio.Semaphore(10)
@@ -272,21 +275,19 @@ async def find(req:FindRequest):
                             if fallback: return fallback,None
                             return {**item,'source_url':item['url'],'slices':[],'text':item.get('snippet',''),'usable':False,'date':page.get('date') or item.get('date')},failure
                         cache.put(item['url'],req.account,page)
-                        canonical=_canonical_url(loaded.get('text',''),item['url'])
+                        canonical,language=await asyncio.to_thread(_page_identity,loaded.get('text',''),item['url'])
                         if canonical: cache.put(canonical,req.account,page)
-                        return {**item,'source_url':item['url'],'url':canonical or item['url'],'slices':page['slices'],'text':page.get('text') or '', 'usable':True, 'date':page.get('date') or item.get('date'), 'canonical':canonical, 'language':_language(loaded.get('text',''),item['url'])},None
+                        return {**item,'source_url':item['url'],'url':canonical or item['url'],'slices':page['slices'],'text':page.get('text') or '', 'usable':True, 'date':page.get('date') or item.get('date'), 'canonical':canonical, 'language':language},None
                     except Exception as error:
                         failure=f'fetch_error:{type(error).__name__}'
                         fallback,reason=await extract_candidate(item,failure)
                         if fallback: return fallback,None
                         return {**item,'source_url':item['url'],'slices':[],'text':item.get('snippet',''),'usable':False,'date':item.get('date')},reason
-            deadline=started+11.5
-            loaded=[]; cursor=0
-            while cursor<len(candidates) and successful_pages<3 and time.monotonic()<deadline:
-                batch=candidates[cursor:cursor+12]
-                cursor+=len(batch)
-                tasks={asyncio.create_task(one(item)):item for item in batch}
-                done,pending=await asyncio.wait(tasks,timeout=max(0,deadline-time.monotonic()))
+            deadline=started+9
+            tasks={asyncio.create_task(one(item)):item for item in candidates}
+            pending=set(tasks)
+            while pending and successful_pages<3 and time.monotonic()<deadline:
+                done,pending=await asyncio.wait(pending,timeout=max(0,deadline-time.monotonic()),return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
                     item=tasks[task]
                     try: page,failure=task.result()
@@ -298,17 +299,15 @@ async def find(req:FindRequest):
                         successful_pages+=1
                     elif failure:
                         failure_reasons[item['url']]=failure
+            if pending:
                 for task in pending:
                     item=tasks[task]
                     task.cancel()
-                    failure_reasons[item['url']]='deadline'
+                    failure_reasons[item['url']]='not_attempted_after_loaded_threshold' if successful_pages>=3 else 'deadline'
                     loaded.append({**item,'source_url':item['url'],'slices':[],'text':item.get('snippet',''),'usable':False,'date':item.get('date')})
-                if pending: break
+                await asyncio.gather(*pending,return_exceptions=True)
             times['fetch']=time.monotonic()-t
-            for item in candidates[cursor:]:
-                failure_reasons[item['url']]='not_attempted_after_loaded_threshold' if successful_pages>=3 else 'deadline'
-                loaded.append({**item,'source_url':item['url'],'slices':[],'text':item.get('snippet',''),'usable':False,'date':item.get('date')})
-            loaded=_dedupe_pages(loaded)
+            loaded=await asyncio.to_thread(_dedupe_pages,loaded)
             t=time.monotonic()
             role_topic=ROLE_TOPICS.get((req.role or '').lower(),req.role)
             ranked=await asyncio.to_thread(rank_pages,loaded,req.query,role_topic)
@@ -341,7 +340,10 @@ async def find(req:FindRequest):
         ranked=await asyncio.wait_for(work(),timeout=12)
     except asyncio.TimeoutError:
         role_topic=ROLE_TOPICS.get((req.role or '').lower(),req.role)
-        ranked=rank_pages([{**item,'slices':[],'text':item.get('snippet',''),'usable':False} for item in candidates[:12]],req.query,role_topic)
+        loaded_urls={page.get('source_url') or page.get('url') for page in loaded}
+        fallback=[{**item,'source_url':item['url'],'slices':[],'text':item.get('snippet',''),'usable':False}
+                  for item in candidates if item['url'] not in loaded_urls]
+        ranked=await asyncio.to_thread(rank_pages,loaded+fallback,req.query,role_topic)
     results=[]
     for p in ranked:
         if len(results) >= 10: break

@@ -35,3 +35,25 @@ def test_five_find_calls_succeed_concurrently(monkeypatch):
     outputs=asyncio.run(run_all())
     assert all(len(x['results'])==1 for x in outputs)
 
+def test_find_cancels_other_fetches_after_three_pages(monkeypatch):
+    started=[]; cancelled=[]
+    async def fake_search(*a):
+        return [{'url':f'https://cancel{i}.test','title':str(i),'snippet':f'topic fallback {i}'} for i in range(6)]
+    async def fake_fetch(url,*a,**kw):
+        started.append(url)
+        if url.endswith(('0.test','1.test','2.test')):
+            await asyncio.sleep(.02)
+        else:
+            try: await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                cancelled.append(url)
+                raise
+        return {'status':200,'url':url,'text':f'topic passage {url}','content':b'topic','content_type':'text/html','warnings':[]}
+    async def no_rerank(url,query,items,timeout): return items
+    monkeypatch.setattr(server,'search',fake_search); monkeypatch.setattr(server,'fetch',fake_fetch)
+    monkeypatch.setattr(server,'rerank_cached',no_rerank); monkeypatch.setattr(server,'FIXTURE_MODE',False)
+    start=time.monotonic(); out=asyncio.run(server.find(request()))
+    assert time.monotonic()-start<1
+    assert len(out['results'])==6
+    assert cancelled
+

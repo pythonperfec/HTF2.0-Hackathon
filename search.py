@@ -259,7 +259,7 @@ async def site_search(base, query, client=None):
         if 'json' in response.headers.get('content-type', ''):
             data = response.json()
             return data if isinstance(data, list) else data.get('results', [])
-        return parse_site(response.text, str(response.url))
+        return await asyncio.to_thread(parse_site, response.text, str(response.url))
     finally:
         if own:
             await client.aclose()
@@ -322,4 +322,4 @@ async def search(query, role=None, source=None, client=None):
                                'canonical_priority': min(x for x in (item.get('canonical_priority'), (previous or {}).get('canonical_priority')) if x is not None) if item.get('canonical_priority') is not None or (previous or {}).get('canonical_priority') is not None else None,
                                'targeted': bool(item.get('targeted') or (previous or {}).get('targeted')),
                                'second_hop_name': item.get('second_hop_name') or (previous or {}).get('second_hop_name')}
-    return select_candidates(list(merged.values()))
+    return await asyncio.to_thread(select_candidates, list(merged.values()))
