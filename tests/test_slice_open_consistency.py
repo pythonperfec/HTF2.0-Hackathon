@@ -106,3 +106,18 @@ def test_find_role_topic_is_remembered_for_inspect_and_kind_is_allowed(monkeypat
     body=response.json()
     assert response.status_code==200 and body['outline'][0]['title'].startswith('Runtime Limits')
     assert all(x['kind'] in {'section','table','chart'} for x in body['outline'])
+
+def test_open_returns_inspected_slice_after_page_cache_refresh(monkeypatch):
+    server.cache.clear(); monkeypatch.setattr(server,'FIXTURE_MODE',False)
+    url='https://refresh.test/page'
+    old_html='<h2>Original section</h2><p>Original version content.</p>'
+    async def fake_fetch(target,account=None,client=None,timeout=15,parse_pdf=False):
+        return {'status':200,'url':target,'text':old_html,'content':old_html.encode(),'content_type':'text/html','warnings':[]}
+    monkeypatch.setattr(server,'fetch',fake_fetch)
+    inspected=client.post('/inspect',json={'contract':'agent-search/1','url':url,'query':'original'}).json()['outline'][0]
+    fresh=server._page_from_text('<h2>Refreshed section</h2><p>Refreshed version content.</p>')
+    server.cache.put(url,None,fresh)
+    opened=client.post('/open',json={'contract':'agent-search/1','url':url,'slice_id':inspected['slice_id']})
+    assert opened.status_code==200
+    assert opened.json()['slice_id']==inspected['slice_id']
+    assert 'Original version content.' in opened.json()['content']

@@ -25,19 +25,35 @@ FIXTURE_MODE=os.getenv('FIXTURE_MODE','0')=='1'
 FIXTURE_URL='https://pine-harbor.example/ferry'
 FIXTURE_HTML='<h1>Pine Harbor Ferry Schedule</h1><h2>Weekend departures</h2><p>Saturday and Sunday: 09:00 and 14:00.</p>'
 TTL=300
+OPEN_SLICE_TTL=900
 ROLE_MEMORY={}
 class Cache:
-    def __init__(self): self.data={}; self.lock=RLock()
+    def __init__(self): self.data={}; self.open_slices={}; self.lock=RLock()
+    def _account_key(self,account): return json.dumps(account,sort_keys=True,default=str)
     def get(self,url,account):
-        key=(url,json.dumps(account,sort_keys=True,default=str))
+        key=(url,self._account_key(account))
         with self.lock:
             item=self.data.get(key)
             if not item or item[0]<time.monotonic(): self.data.pop(key,None); return None
             return item[1]
     def put(self,url,account,value):
-        with self.lock: self.data[(url,json.dumps(account,sort_keys=True,default=str))]=(time.monotonic()+TTL,value)
+        with self.lock: self.data[(url,self._account_key(account))]=(time.monotonic()+TTL,value)
+    def remember_open_slices(self,url,account,slices,warnings,date):
+        now=time.monotonic(); account_key=self._account_key(account)
+        with self.lock:
+            for key,value in list(self.open_slices.items()):
+                if value[0]<now: self.open_slices.pop(key,None)
+            for item in slices:
+                value={**item,'warnings':list(warnings),'date':item.get('date') or date}
+                self.open_slices[(url,account_key,item['slice_id'])]=(now+OPEN_SLICE_TTL,value)
+    def get_open_slice(self,url,account,slice_id):
+        key=(url,self._account_key(account),slice_id)
+        with self.lock:
+            item=self.open_slices.get(key)
+            if not item or item[0]<time.monotonic(): self.open_slices.pop(key,None); return None
+            return item[1]
     def clear(self):
-        with self.lock:self.data.clear()
+        with self.lock:self.data.clear(); self.open_slices.clear()
 cache=Cache()
 rerank_queue=SerialReranker()
 
@@ -429,6 +445,7 @@ async def inspect(req:InspectRequest):
         if safe_slices:
             warnings.append({'code':'partial','detail':'Page yielded no usable slices; extraction fallback unavailable.'})
         return {'outline':[],'warnings':warnings}
+    cache.remember_open_slices(req.url,req.account,slices[:8],warnings,page.get('date'))
     return {'outline':[SliceOutline(**{k:s[k] for k in ('slice_id','kind','title','tokens')}) for s in slices[:8]],'warnings':warnings}
 
 @app.post('/open',response_model=OpenReply)
@@ -440,6 +457,10 @@ async def open_slice(req:OpenRequest):
             if s['slice_id']==req.slice_id:
                 if _injected_user_post(s): break
                 return OpenReply(slice_id=s['slice_id'],kind=s['kind'],content=s['content'],date=s.get('date'),warnings=page['warnings'])
+    snapshot=cache.get_open_slice(req.url,req.account,req.slice_id)
+    if snapshot and not _injected_user_post(snapshot):
+        return OpenReply(slice_id=snapshot['slice_id'],kind=snapshot['kind'],content=snapshot['content'],
+                         date=snapshot.get('date'),warnings=snapshot.get('warnings',[]))
     return JSONResponse(status_code=404,content={'error':{'code':'not_found','message':'No such slice.'}})
 
 if __name__=='__main__':
