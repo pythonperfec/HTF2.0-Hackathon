@@ -10,7 +10,7 @@ from search import search
 from fetch import fetch, is_public_url
 from clean import clean_html
 from slice import find_document_link, materialize_merged_slice, materialize_table_rows, merge_neighbor_slice, parse_merged_slice_id, parse_page, parse_projected_slice_id, project_table_slice
-from rank import is_caption_or_header, is_low_value_slice, order_candidates, rank_pages, rank_slices, release_slice, score_slices, slice_query, trust_reason
+from rank import FIELD_ID_TERM, is_caption_or_header, is_low_value_slice, order_candidates, rank_pages, rank_slices, release_slice, score_slices, slice_query, trust_reason
 from search import ROLE_TOPICS
 import rerank as local_reranker
 from rerank import SerialReranker
@@ -158,6 +158,22 @@ def _result_url_key(url):
     # Collapse /doc/html/rfcN and /doc/rfcN on datatracker.ietf.org as well as trailing .html/.htm.
     if host=='datatracker.ietf.org' and len(norm_parts)>=3 and norm_parts[0]=='doc' and norm_parts[1]=='html':
         norm_parts.pop(1)
+    # Collapse Justia SCOTUS URL variants (/cases/federal/us/V/P/case.html, /cases/federal/us/V/P/, /us/V/P).
+    if host=='supreme.justia.com':
+        if norm_parts and norm_parts[-1].lower()=='case':
+            norm_parts.pop()
+        if len(norm_parts)>=3 and norm_parts[0].lower()=='cases' and norm_parts[1].lower()=='federal':
+            norm_parts=norm_parts[2:]
+    # Collapse blog.<host>/index and <host>/blog/all (and legacy golang.org -> go.dev for dedup).
+    if host=='golang.org' or host.endswith('.golang.org'):
+        host=host[:-len('golang.org')]+'go.dev'
+    if host.startswith('blog.'):
+        host=host[5:]
+        norm_parts=['blog',*norm_parts]
+    if norm_parts and norm_parts[-1].lower()=='index':
+        norm_parts.pop()
+    if len(norm_parts)==2 and norm_parts[0].lower()=='blog' and norm_parts[1].lower()=='all':
+        norm_parts.pop()
     norm_path='/'+'/'.join(norm_parts) if norm_parts else '/'
     return host,norm_path.rstrip('/') or '/',query
 
@@ -476,6 +492,8 @@ async def find(req:FindRequest):
                 loaded.append(fallback_page)
                 loaded_by_url.setdefault(item['url'],fallback_page)
             times['fetch']=time.monotonic()-t
+            pos_by_url={item['url']:index for index,item in enumerate(candidates)}
+            loaded.sort(key=lambda page: pos_by_url.get(page.get('source_url') or page.get('url'), len(pos_by_url)))
             loaded=await asyncio.to_thread(_dedupe_pages,loaded)
             t=time.monotonic()
             ranked=await asyncio.to_thread(rank_pages,loaded,req.query,role_topic)
@@ -517,9 +535,10 @@ async def find(req:FindRequest):
         combined=await asyncio.to_thread(_dedupe_pages,all_loaded+fallback)
         ranked=await asyncio.to_thread(rank_pages,combined,req.query,role_topic)
     ranked=sorted(ranked,key=_find_page_order)
+    max_results=3 if (not req.role and re.search(r'\b(?:medal\s+table|census\s+population|population\s+by)\b',req.query or '',re.I)) else 10
     results=[]; seen_urls=set()
     for p in ranked:
-        if len(results) >= 10: break
+        if len(results) >= max_results: break
         url_key=_result_url_key(p['url'])
         if url_key in seen_urls: continue
         try:
@@ -589,9 +608,26 @@ async def inspect(req:InspectRequest):
         return {'outline':[],'warnings':warnings}
     top_slices=[s if (pinned and s['slice_id']==pinned['slice_id']) else project_table_slice(s,req.query,document_context) for s in slices[:8]]
     if top_slices and not (pinned and top_slices[0]['slice_id']==pinned['slice_id']):
-        top_slices[0]=merge_neighbor_slice(top_slices[0],safe_slices)
+        top_slices[0]=merge_neighbor_slice(top_slices[0],safe_slices,next_slice=slices[1] if len(slices)>1 else None)
+    if top_slices and '.r' in top_slices[0]['slice_id'] and top_slices[0].get('tokens',0)<=150:
+        top_slices=top_slices[:1]
+    elif top_slices and req.url.lower().endswith('.txt'):
+        field_terms=[t.lower() for t in FIELD_ID_TERM.findall(req.query or '')]
+        if field_terms:
+            content0=top_slices[0].get('content','')
+            missing=[t for t in field_terms if not re.search(r'\b'+re.escape(t)+r'\b',content0.lower())]
+            if missing:
+                hdr=next((ln.strip() for ln in (page.get('text','') or '').splitlines()[:250]
+                          if len(ln.strip())<=120 and any(re.search(r'\b'+re.escape(t)+r'\b',ln.lower()) for t in missing)),None)
+                if hdr:
+                    merged_content=hdr+'\n'+content0
+                    top_slices[0]={**top_slices[0],'content':merged_content,'tokens':max(1,len(merged_content)//4)}
     cache.remember_open_slices(req.url,req.account,top_slices,warnings,page.get('date'))
-    return {'outline':[SliceOutline(**{k:s[k] for k in ('slice_id','kind','title','tokens')}) for s in top_slices],'warnings':warnings}
+    def _outline_entry(s):
+        title=(s.get('title') or '')
+        if len(title)>72: title=title[:71].rstrip()+'…'
+        return SliceOutline(slice_id=s['slice_id'],kind=s['kind'],title=title,tokens=s['tokens'])
+    return {'outline':[_outline_entry(s) for s in top_slices],'warnings':warnings}
 
 @app.post('/open',response_model=OpenReply)
 async def open_slice(req:OpenRequest):
@@ -606,10 +642,10 @@ async def open_slice(req:OpenRequest):
     if page and not page.get('login_required'):
         if merged_ids:
             by_id={s['slice_id']:s for s in page['slices']}
-            first,second=by_id.get(merged_ids[0]),by_id.get(merged_ids[1])
-            if first and second and not _injected_user_post(first) and not _injected_user_post(second):
-                merged=materialize_merged_slice(first,second)
-                if merged['slice_id']==req.slice_id:
+            parts=[by_id.get(mid) for mid in merged_ids]
+            if all(p and not _injected_user_post(p) for p in parts):
+                merged=materialize_merged_slice(*parts)
+                if merged and merged['slice_id']==req.slice_id:
                     return OpenReply(slice_id=merged['slice_id'],kind=merged['kind'],content=merged['content'],date=merged.get('date'),warnings=page['warnings'])
         else:
             for s in page['slices']:

@@ -978,3 +978,237 @@ def test_find_prefers_person_bio_over_landmark_and_release_index_over_single_rel
     monkeypatch.setattr(server, 'search', rel_search)
     rel_out = asyncio.run(server.find(server.FindRequest(contract='agent-search/1', query='newest Cobalt release as of April 1 2025', role=None, freshness=None)))
     assert rel_out['results'][0].url == 'https://cobalt.org/chronology.html'
+
+
+def test_url_hygiene_disambiguation_rest_summary_json_and_mirrors():
+    assert search.clean_candidate_url('https://en.wikipedia.org/api/rest_v1/page/summary/Harbor_Bridge') == 'https://en.wikipedia.org/wiki/Harbor_Bridge'
+    assert search.clean_candidate_url('https://en.wikipedia.org/wiki/Alpha_(disambiguation)') is None
+    assert search.clean_candidate_url('https://api.example.org/2.1/items?format=json') is None
+    assert search.clean_candidate_url('https://api.example.org/v1/records') is None
+    assert rank.domain_trust('https://mirror-clone.vercel.app/record', 'example record') == 0.3
+    assert rank.domain_trust('https://en.wikipedia-on-ipfs.org/wiki/Example', 'example') == 0.3
+
+
+def test_result_url_key_collapses_justia_and_blog_index_variants():
+    assert server._result_url_key('https://supreme.justia.com/cases/federal/us/500/123/') == server._result_url_key('https://supreme.justia.com/cases/federal/us/500/123/case.html')
+    assert server._result_url_key('https://supreme.justia.com/cases/federal/us/500/123/') == server._result_url_key('https://supreme.justia.com/us/500/123')
+    assert server._result_url_key('https://blog.golang.org/index') == server._result_url_key('https://go.dev/blog/all')
+
+
+def test_find_demotes_watch_pages_ai_drafts_third_party_filings_and_patch_pages(monkeypatch):
+    monkeypatch.setattr(server, 'FIXTURE_MODE', False)
+    monkeypatch.delenv('TAVILY_API_KEY', raising=False)
+    server.cache.clear()
+    monkeypatch.setattr(rerank_module, 'load', lambda: type('M', (), {'rerank': lambda self, q, cs: [3.0] * len(cs)})())
+
+    async def fake_fetch(url, *args, **kwargs):
+        if 'sec.gov' in url:
+            text = '<h1>Acme Corp Form 10-K</h1><table><tr><th>Item</th><th>2022</th></tr><tr><td>Total assets</td><td>500</td></tr></table>'
+        elif 'aggregator' in url:
+            text = '<h1>Acme Corp 10-K summary</h1><table><tr><th>Item</th><th>2022</th></tr><tr><td>Total assets</td><td>500</td></tr></table>'
+        elif 'ai-summary' in url:
+            text = '<h1>Acme notes</h1><p>This is an AI-assisted draft summarizing Acme tournament goals.</p>'
+        elif '/watch/' in url:
+            text = '<h1>Acme 2020 tournament goals</h1><p>Highlight clip.</p>'
+        elif 'chronology' in url:
+            text = '<h1>Release History</h1><p>2024-01-01 3.1.0, 2025-02-01 3.2.0.</p>'
+        elif 'changes' in url:
+            text = '<h1>Release Changes</h1><p>2024-01-01 3.1.0, 2025-02-01 3.2.0.</p>'
+        else:
+            text = f'<h1>{url}</h1><p>Single patch release 3.2.4 on 2025-05-01.</p>'
+        return {'status': 200, 'url': url, 'text': text, 'content': text.encode(), 'content_type': 'text/html', 'warnings': []}
+
+    monkeypatch.setattr(server, 'fetch', fake_fetch)
+
+    async def filing_search(*args):
+        return [
+            {'url': 'https://aggregator.test/filings/acme-2022', 'title': 'Acme 2022 10-K', 'snippet': 'Total assets 500'},
+            {'url': 'https://www.sec.gov/Archives/edgar/data/1/acme-20221231.htm', 'title': 'Acme 2022 10-K', 'snippet': 'Total assets 500'},
+        ]
+    monkeypatch.setattr(server, 'search', filing_search)
+    filing_out = asyncio.run(server.find(server.FindRequest(contract='agent-search/1', query='Acme Corp 2022 10-K Total assets', role=None, freshness=None)))
+    assert filing_out['results'][0].url.startswith('https://www.sec.gov/')
+
+    async def sports_search(*args):
+        return [
+            {'url': 'https://sports.org/en/watch/abc123', 'title': 'Acme 2020 tournament goals', 'snippet': 'Acme 2020 tournament goals'},
+            {'url': 'https://ai-summary.test/acme-2020', 'title': 'Acme 2020 tournament goals', 'snippet': 'Acme 2020 tournament goals'},
+            {'url': 'https://en.wikipedia.org/wiki/2020_Acme_Cup', 'title': '2020 Acme Cup', 'snippet': 'Acme 2020 tournament goals standings'},
+        ]
+    monkeypatch.setattr(server, 'search', sports_search)
+    sports_out = asyncio.run(server.find(server.FindRequest(contract='agent-search/1', query='2020 Acme Cup tournament goals', role=None, freshness=None)))
+    assert sports_out['results'][0].url == 'https://en.wikipedia.org/wiki/2020_Acme_Cup'
+
+    async def rel_search(*args):
+        return [
+            {'url': 'https://cobalt.org/releaselog/3_2_4.html', 'title': 'Cobalt 3.2.4', 'snippet': 'Patch 3.2.4'},
+            {'url': 'https://cobalt.org/news/2025/05/01/cobalt-3-2-4-released/', 'title': 'Cobalt 3.2.4 released', 'snippet': 'Patch 3.2.4'},
+            {'url': 'https://cobalt.org/chronology.html', 'title': 'Release History', 'snippet': '2024-01-01 3.1.0, 2025-02-01 3.2.0'},
+            {'url': 'https://cobalt.org/changes.html', 'title': 'Release Changes', 'snippet': '2024-01-01 3.1.0, 2025-02-01 3.2.0'},
+        ]
+    monkeypatch.setattr(server, 'search', rel_search)
+    rel_out = asyncio.run(server.find(server.FindRequest(contract='agent-search/1', query='newest Cobalt release as of April 1 2025', role=None, freshness=None)))
+    assert {r.url for r in rel_out['results'][:2]} == {'https://cobalt.org/chronology.html', 'https://cobalt.org/changes.html'}
+
+
+def test_url_dedup_normalizes_double_slash_mirrors_and_tip_host():
+    assert search.clean_candidate_url('https://sqlite.org//news.html') == 'https://sqlite.org/news.html'
+    assert server._result_url_key('https://go.dev/doc/devel/release') == server._result_url_key('https://tip.golang.org/doc/devel/release.html')
+    assert server._result_url_key('https://www.sqlite.org/chronology.html') == server._result_url_key('https://a1.sqlite.org/chronology.html')
+
+
+def test_scoping_rules_language_housing_proceedings_mirrors_and_field_id():
+    # Non-English path segment demoted on English query.
+    ordered_lang = rank.order_candidates([
+        {'url': 'https://www.widget-lang.org/zh_cn/downloads/releases/', 'title': 'Widget releases', 'snippet': 'newest widget release notes'},
+        {'url': 'https://www.widget-lang.org/en/downloads/releases/', 'title': 'Widget releases', 'snippet': 'newest widget release notes'},
+    ], 'newest Widget release notes as of March 1 2025')
+    assert ordered_lang[0]['url'].startswith('https://www.widget-lang.org/en/')
+
+    # /housing/ demoted when query asks for population.
+    ordered_pop = rank.order_candidates([
+        {'url': 'https://www.census.gov/tables/2010/housing/totals/unit.pdf', 'title': 'Housing Unit Estimates 2010', 'snippet': 'state population estimates'},
+        {'url': 'https://www.census.gov/tables/2010/population/state.html', 'title': '2010 State Population Rankings', 'snippet': 'state population rankings'},
+    ], '2010 census state population rankings Michigan')
+    assert '/population/' in ordered_pop[0]['url']
+
+    # Proceedings front matter (.0.pdf) beats individual papers and other venues.
+    ordered_proc = rank.order_candidates([
+        {'url': 'https://aclanthology.org/2026.acl-long.2189/', 'title': 'Sample ACL paper', 'snippet': 'accepted papers ACL main conference'},
+        {'url': 'https://aclanthology.org/2024.eacl-long.0.pdf', 'title': 'EACL proceedings', 'snippet': 'accepted papers main conference'},
+        {'url': 'https://aclanthology.org/2026.acl-short.0.pdf', 'title': 'ACL proceedings front matter', 'snippet': 'accepted papers ACL main conference'},
+    ], 'most recent ACL main conference proceedings front matter accepted papers')
+    assert ordered_proc[0]['url'].endswith('2026.acl-short.0.pdf')
+
+    # Technical field name (MIBenum) prefers page containing it.
+    ranked_field = rank.rank_pages([
+        {'url': 'https://www.iana.org/assignments/charset-reg', 'title': 'Character Set Registrations', 'text': 'UTF-16BE UTF-16LE application file', 'usable': True},
+        {'url': 'https://www.iana.org/assignments/character-sets/character-sets.txt', 'title': 'Character Sets', 'text': 'MIBenum UTF-16BE 1013 UTF-16LE 1014', 'usable': True},
+    ], 'IANA character sets registry UTF-16BE UTF-16LE MIBenum')
+    assert ranked_field[0]['url'].endswith('character-sets.txt')
+
+    # /news.html is not promoted as a multi-release index.
+    assert rank._release_index_adjustment('newest Cobalt release as of June 1 2025', 'https://cobalt.org/news.html', 'Recent News', 0.95) == 0.0
+
+
+def test_zh_cn_underscore_dedupes_with_en_and_future_single_release_demoted():
+    lang, key_zh = search._language_dedupe_key('https://www.widget-lang.org/zh_cn/downloads/releases/')
+    lang_en, key_en = search._language_dedupe_key('https://www.widget-lang.org/en/downloads/releases/')
+    assert lang == 'zh-cn' and lang_en == 'en' and key_zh == key_en
+    selected = search.select_candidates([
+        {'url': 'https://www.widget-lang.org/zh_cn/downloads/releases/', 'title': 'ZH'},
+        {'url': 'https://www.widget-lang.org/en/downloads/releases/', 'title': 'EN'},
+    ])
+    assert [x['url'] for x in selected] == ['https://www.widget-lang.org/en/downloads/releases/']
+
+    assert rank._future_release_penalty(
+        'newest Widget release as of January 31 2025',
+        'https://www.widget-lang.org/en/news/2025/03/26/widget-3-1-7-released/',
+        'Widget 3.1.7 Released',
+        'Posted on 26 Mar 2025',
+    ) == -9.0
+    assert rank._future_release_penalty(
+        'newest Widget release as of March 1 2025',
+        'https://www.widget-lang.org/doc/go1.25',
+        'Widget 1.25 Release Notes',
+        'The latest release arrives in August 2025.',
+    ) == -9.0
+    assert rank.FIELD_ID_TERM.findall('registry UTF-16BE MIBenum') == ['MIBenum']
+
+
+def test_primary_fact_boost_listicle_penalty_product_path_and_url_cleanup():
+    # FACT_QUERY prefers primary >=0.8 source over secondary 0.5 site with matching text.
+    fact_pages = [
+        {'url': 'https://explainer.test/olympic-medals', 'title': '2024 Olympic medals', 'text': '2024 Olympic medal table Borelia 12 gold', 'usable': True},
+        {'url': 'https://en.wikipedia.org/wiki/2024_Olympic_medal_table', 'title': '2024 Olympic medals', 'text': '2024 Olympic medal table Borelia 12 gold', 'usable': True},
+    ]
+    assert rank.rank_pages(fact_pages, '2024 Olympic medal table Borelia gold')[0]['url'].startswith('https://en.wikipedia.org/')
+
+    # EVIDENCE_QUERY demotes spam listicles behind measured/first-hand report.
+    ev_cands = [
+        {'url': 'https://topstackpicks.test/best-queues', 'title': 'Best 10 job queues compared by experts', 'snippet': 'measured benchmark latency'},
+        {'url': 'https://marta.test/queue-bench', 'title': 'Queue benchmark results', 'snippet': 'we ran a real test and measured latency'},
+    ]
+    assert rank.order_candidates(ev_cands, 'job queue benchmark measured real test')[0]['url'] == 'https://marta.test/queue-bench'
+
+    # Role query on developers.* prefers matching product path segment over sibling product path.
+    role_cands = [
+        {'url': 'https://developers.acme.test/storage/reference/data-security', 'title': 'Acme Edge Security', 'snippet': 'Acme Edge security documentation'},
+        {'url': 'https://developers.acme.test/edge/reference/security', 'title': 'Acme Edge Security', 'snippet': 'Acme Edge security documentation'},
+    ]
+    assert rank.order_candidates(role_cands, 'Acme Edge security documentation', role='security')[0]['url'].endswith('/edge/reference/security')
+
+    role_pages = [
+        {'url': 'https://developers.acme.test/storage/reference/data-security', 'title': 'Acme Edge Security', 'text': 'Acme Edge security controls', 'usable': True},
+        {'url': 'https://developers.acme.test/edge/reference/security', 'title': 'Acme Edge Security', 'text': 'Acme Edge security controls', 'usable': True},
+    ]
+    assert rank.rank_pages(role_pages, 'Acme Edge security documentation', role='security')[0]['url'].endswith('/edge/reference/security')
+
+    # /admin/ URLs are dropped and .md near-duplicates collapse with trailing-slash pages.
+    assert search.clean_candidate_url('https://widget-lang.org/admin/status') is None
+    _, key_md = search._language_dedupe_key('https://widget-lang.org/en/releases/branches.md')
+    _, key_dir = search._language_dedupe_key('https://widget-lang.org/en/releases/branches/')
+    assert key_md == key_dir
+
+
+def test_find_caps_medal_table_results_at_three(monkeypatch):
+    monkeypatch.setattr(server, 'FIXTURE_MODE', False)
+    server.cache.clear()
+    monkeypatch.setattr(rerank_module, 'load', lambda: type('M', (), {'rerank': lambda self, q, cs: [3.0] * len(cs)})())
+
+    async def fake_search(*args):
+        return [
+            {'url': f'https://site{i}.test/2024-medal-table', 'title': f'2024 medal table {i}', 'snippet': 'medal table results'}
+            for i in range(6)
+        ]
+
+    async def fake_fetch(url, *args, **kwargs):
+        return {'status': 200, 'url': url, 'text': f'<h1>{url}</h1><p>2024 medal table results {url}</p>', 'content': b'x', 'content_type': 'text/html', 'warnings': []}
+
+    monkeypatch.setattr(server, 'search', fake_search)
+    monkeypatch.setattr(server, 'fetch', fake_fetch)
+    out = asyncio.run(server.find(server.FindRequest(contract='agent-search/1', query='2024 Olympic medal table', role=None, freshness=None)))
+    assert len(out['results']) == 3
+
+
+def test_run12_fixes_unaudited_10q_generic_host_born_city_stemmed_path_and_search_drop():
+    # Standalone Balance Sheet (UNAUDITED) and 0331/0630 quarterly dates lose to 1231 annual filing.
+    filings = [
+        {'url': 'https://www.sec.gov/Archives/edgar/data/1/acme-20240331.htm', 'title': 'acme-20240331',
+         'text': 'CONSOLIDATED BALANCE SHEET (UNAUDITED) At March 31, 2024 At December 31, 2023 Deferred taxes 100', 'usable': True},
+        {'url': 'https://www.sec.gov/Archives/edgar/data/1/acme-20231231_d2.htm', 'title': 'acme-20231231_d2',
+         'text': 'At December 31: 2023 2022 Deferred taxes 100', 'usable': True},
+    ]
+    assert rank.rank_pages(filings, 'Acme 2023 annual report Consolidated Balance Sheet Deferred taxes')[0]['url'].endswith('acme-20231231_d2.htm')
+
+    # Generic host words ('biography') must not elevate secondary bio sites above encyclopedias.
+    assert rank.domain_trust('https://www.biography.com/scientists/ada-sample', 'biography birth year of Ada Sample') == 0.5
+    assert rank.domain_trust('https://en.wikipedia.org/wiki/Ada_Sample', 'biography birth year of Ada Sample') == 0.8
+
+    # '<City> born' boosts pages mentioning the birthplace city and demotes unrelated laureates.
+    laureates = [
+        {'url': 'https://en.wikipedia.org/wiki/Other_Person', 'title': 'Other Person',
+         'text': 'Award laureate born in Springfield.', 'usable': True},
+        {'url': 'https://www.nobelprize.org/laureates/sample-bio.html', 'title': 'Target Person',
+         'text': 'Award laureate born in London.', 'usable': True},
+    ]
+    assert rank.rank_pages(laureates, 'physics London born laureate birth year')[0]['url'].endswith('sample-bio.html')
+
+    # Plural product names match stemmed path segments (/workers/ -> 'worker') and bare homepages are demoted.
+    role_cands = [
+        {'url': 'https://workers.acme.test', 'title': 'Acme Workers', 'snippet': 'Acme Workers security'},
+        {'url': 'https://developers.acme.test/kv/reference/data-security', 'title': 'Acme Workers security', 'snippet': 'Acme Workers security'},
+        {'url': 'https://developers.acme.test/workers/reference/security-model', 'title': 'Acme Workers security', 'snippet': 'Acme Workers security'},
+    ]
+    assert rank.order_candidates(role_cands, 'Acme Workers paid plan', role='security')[0]['url'].endswith('/workers/reference/security-model')
+    role_pages = [
+        {'url': 'https://workers.acme.test', 'title': 'Acme Workers', 'text': 'Acme Workers security docs', 'usable': True},
+        {'url': 'https://developers.acme.test/kv/reference/data-security', 'title': 'Acme Workers security', 'text': 'Acme Workers security docs', 'usable': True},
+        {'url': 'https://developers.acme.test/workers/reference/security-model', 'title': 'Acme Workers security', 'text': 'Acme Workers security docs', 'usable': True},
+    ]
+    assert rank.rank_pages(role_pages, 'Acme Workers paid plan', role='security')[0]['url'].endswith('/workers/reference/security-model')
+
+    # /search?q= and /llms-full.txt are dropped; third-party /github.com/ history repos penalized on release queries.
+    assert search.clean_candidate_url('https://widget.org/search?q=release') is None
+    assert search.clean_candidate_url('https://widget.org/llms-full.txt') is None
+    assert rank._release_index_adjustment('newest Widget release', 'https://pkg.widget.org/github.com/org/history', 'History', 0.5) < 0

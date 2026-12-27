@@ -177,20 +177,20 @@ def _strip_tracking_query(query_string):
 
 def _language_dedupe_key(url):
     parsed = urlparse(url)
-    host = re.sub(r'^www(?:2|3)?\.', '', (parsed.hostname or '').lower())
+    host = re.sub(r'^(?:www\d*|a\d+|tip)\.', '', (parsed.hostname or '').lower())
     lang = ''
     if host.endswith('.wikipedia.org'):
-        sub = host.split('.', 1)[0]
+        sub = host.split('.', 1)[0].replace('_', '-')
         if sub in KNOWN_LANG_CODES:
             lang = sub
             host = 'wikipedia.org'
     parts = [part for part in parsed.path.split('/') if part and part.lower() != 'draft']
-    if not lang and parts and parts[0].lower() in KNOWN_LANG_CODES:
-        lang = parts[0].lower()
+    if not lang and parts and parts[0].lower().replace('_', '-') in KNOWN_LANG_CODES:
+        lang = parts[0].lower().replace('_', '-')
         parts = parts[1:]
-    # Strip trailing .html/.htm and empty query values for near-duplicate detection.
+    # Strip trailing .html/.htm/.md and empty query values for near-duplicate detection.
     if parts:
-        parts[-1] = re.sub(r'\.html?$', '', parts[-1], flags=re.I)
+        parts[-1] = re.sub(r'\.(?:html?|md)$', '', parts[-1], flags=re.I)
     query_pairs = [(k, v) for k, v in parse_qsl(_strip_tracking_query(parsed.query), keep_blank_values=False)]
     kept_pairs = []
     for k, v in query_pairs:
@@ -221,12 +221,18 @@ def clean_candidate_url(url):
     if any(host == domain or host.endswith('.' + domain) for domain in DROP_DOMAINS):
         return None
     if host.endswith('wikipedia.org'):
-        match = re.match(r'^/api/rest_v1/page/html/(.+)$', parsed.path, re.I)
+        match = re.match(r'^/api/rest_v1/page/(?:html|summary)/(.+)$', parsed.path, re.I)
         if match:
             url = urlunparse((parsed.scheme, parsed.netloc, '/wiki/' + match.group(1), parsed.query, '', ''))
             parsed = urlparse(url)
     path = parsed.path.lower()
+    if re.search(r'/admin(?:/|$)', path) or re.search(r'/llms(?:-full)?\.txt$', path):
+        return None
+    if re.search(r'/search$', path) and re.search(r'(?:^|&)q=', parsed.query, re.I):
+        return None
     if host.endswith('wikipedia.org'):
+        if unquote(path).rstrip('/').endswith('_(disambiguation)'):
+            return None
         if re.search(r'/wiki/(?:talk|user|user_talk|history):', path) or re.search(r'(?:^|/)wiki/(?:special:|talk:|user:)', path):
             return None
         params = parsed.query.lower()
@@ -234,9 +240,14 @@ def clean_candidate_url(url):
             return None
         if path.endswith('/history') or '/history/' in path:
             return None
+    if re.search(r'(?:^|&)format=json(?:&|$)', parsed.query, re.I):
+        return None
+    if host.startswith('api.') and re.search(r'/(?:api|v\d+(?:\.\d+)?)/', path):
+        return None
+    cleaned_path = parsed.path if host == 'web.archive.org' else re.sub(r'/{2,}', '/', parsed.path)
     cleaned_query = _strip_tracking_query(parsed.query)
-    if cleaned_query != parsed.query:
-        url = urlunparse((parsed.scheme, parsed.netloc, parsed.path, parsed.params, cleaned_query, ''))
+    if cleaned_query != parsed.query or cleaned_path != parsed.path:
+        url = urlunparse((parsed.scheme, parsed.netloc, cleaned_path, parsed.params, cleaned_query, ''))
     return url
 
 

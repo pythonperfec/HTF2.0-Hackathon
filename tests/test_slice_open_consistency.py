@@ -363,3 +363,355 @@ def test_small_table_trims_to_matching_rows_drops_intro_prose_and_handles_missin
     assert '.r' not in tbl_full['slice_id']
     opened_full=client.post('/open',json={'contract':'agent-search/1','url':url,'slice_id':tbl_full['slice_id']})
     assert opened_full.status_code==200 and 'North | 100 | +5' in opened_full.json()['content'] and 'Coast | 190 | +9' in opened_full.json()['content']
+
+
+def test_markdown_docket_headers_and_boilerplate_sections_rank_last():
+    from rank import is_caption_or_header, is_low_value_slice, rank_slices
+    inline_docket = {
+        'slice_id': '1-a', 'kind': 'section', 'title': 'North v. South, 500 U.S. 10 (1990)',
+        'tokens': 120,
+        'content': 'North v. South, 500 U.S. 10 (1990)\n**Argued:**December 9, 1989 **Reargued:**December 7, 1990 **Decided:**June 1, 1991',
+    }
+    multiline_docket = {
+        'slice_id': '2-b', 'kind': 'section', 'title': 'U.S. Supreme Court',
+        'tokens': 100,
+        'content': '**North v. South**\n**No. 155**\n**Argued January 15, 1990**\n**Decided March 18, 1990**',
+    }
+    bibtex = {
+        'slice_id': '3-c', 'kind': 'section', 'title': 'Export citation',
+        'tokens': 80,
+        'content': 'Paper Title > Export citation\n%0 Conference Proceedings\n%T Sample Paper',
+    }
+    whats_next = {
+        'slice_id': '4-d', 'kind': 'section', 'title': "Security guide > What's next",
+        'tokens': 80,
+        'content': "Security guide > What's next\n- See the networking guide.\n- See IAM controls.",
+    }
+    related = {
+        'slice_id': '5-e', 'kind': 'section', 'title': 'Related content:',
+        'tokens': 60,
+        'content': 'Related content:\nAnother article from the archive.',
+    }
+    nav_menu = {
+        'slice_id': '6-f', 'kind': 'section', 'title': 'Facts',
+        'tokens': 40,
+        'content': 'Facts\nNavigate to: Summary-- Facts-- Lecture-- Biographical-- Photo gallery--',
+    }
+    opinion = {
+        'slice_id': '7-g', 'kind': 'section', 'title': 'Opinion',
+        'tokens': 220,
+        'content': 'We hold that equal access applies to every public facility under the Fourteenth Amendment.',
+    }
+    assert is_caption_or_header(inline_docket)
+    assert is_caption_or_header(multiline_docket)
+    assert is_low_value_slice(bibtex)
+    assert is_low_value_slice(whats_next)
+    assert is_low_value_slice(related)
+    assert is_low_value_slice(nav_menu)
+    ordered = rank_slices(
+        [inline_docket, multiline_docket, bibtex, whats_next, related, nav_menu, opinion],
+        'North v. South 500 U.S. 10 majority opinion equal access',
+    )
+    assert ordered[0]['slice_id'] == '7-g'
+
+
+def test_project_table_excludes_context_and_as_of_and_prefers_primary_column():
+    from slice import project_table_slice, split_table_content
+    medal_table = {
+        'slice_id': '1-m', 'kind': 'table', 'title': '1999 Regional Games medal table', 'tokens': 200,
+        'content': (
+            '1999 Regional Games medal table\n'
+            'Rank | Country | Gold | Silver | Bronze | Total\n'
+            '1 | Northland | 10 | 5 | 4 | 19\n'
+            '2 | Valoria | 8 | 5 | 16 | 29\n'
+            '3 | Solaria | 6 | 4 | 2 | 12\n'
+            '4 | Independent Regional Entry | 0 | 1 | 2 | 3'
+        ),
+    }
+    projected = project_table_slice(
+        medal_table,
+        '1999 Regional Games overall medal table Valoria bronze medals country row',
+        document_context='https://example.org/1999_Regional_Games_medal_table 1999 Regional Games medal table',
+    )
+    assert 'Valoria | 8 | 5 | 16 | 29' in projected['content']
+    assert 'Independent Regional Entry' not in projected['content']
+
+    types_table = {
+        'slice_id': '2-t', 'kind': 'table', 'title': 'Numeric Types', 'tokens': 220,
+        'content': (
+            'Table 2.1. Numeric Types\n'
+            'Name | Storage Size | Description | Range\n'
+            'tiny | 2 bytes | small integer | -32768 to +32767\n'
+            'whole | 4 bytes | standard integer | -2147483648 to +2147483647\n'
+            'exactdec | variable | user-specified precision | up to 100 digits\n'
+            'float32 | 4 bytes | variable precision | 6 digits\n'
+            'float64 | 8 bytes | variable precision | 15 digits'
+        ),
+    }
+    _, header, data_rows = split_table_content(types_table['content'])
+    assert header == ['Name | Storage Size | Description | Range']
+    assert data_rows[0].startswith('tiny | ')
+    projected_types = project_table_slice(
+        types_table,
+        'WidgetDB 9 numeric types table storage size range float32 float64 precision',
+        document_context='https://widgetdb.org/docs/9/numeric.html Numeric Types',
+    )
+    assert 'float32 | 4 bytes' in projected_types['content']
+    assert 'float64 | 8 bytes' in projected_types['content']
+    assert 'exactdec | variable' not in projected_types['content']
+
+    unsupported = {
+        'slice_id': '3-u', 'kind': 'table', 'title': 'Unsupported previous releases', 'tokens': 160,
+        'content': (
+            'Unsupported previous releases\n'
+            'Series | Latest | End of support\n'
+            '4.1 | 4.1.9 | December 3, 2025\n'
+            '4.0 | 4.0.8 | April 2, 2025\n'
+            '3.9 | 3.9.7 | January 1, 2024\n'
+            '3.8 | 3.8.6 | October 1, 2023'
+        ),
+    }
+    untouched = project_table_slice(
+        unsupported,
+        'Widget latest LTS series as of December 31, 2025 official release notes',
+        document_context='https://widget.org/download How to get Widget',
+    )
+    assert untouched['slice_id'] == '3-u'
+
+
+def test_rank_slices_prefers_primary_tables_and_supported_versions():
+    from rank import rank_slices
+    delta_table = {
+        'slice_id': '1-d', 'kind': 'table', 'title': 'List of official changes by country', 'tokens': 80,
+        'content': 'Changes in medal standings\nNOC | Gold | Silver | Bronze | Net change\nJapan | +1 | −1 | 0 | 0\nSpain | 0 | 0 | +1 | +1',
+    }
+    main_table = {
+        'slice_id': '2-m', 'kind': 'table', 'title': '2004 Summer Games medal table', 'tokens': 120,
+        'content': '2004 Summer Games medal table\nRank | NOC | Gold | Silver | Bronze | Total\n5 | Japan | 16 | 9 | 12 | 37\n20 | Spain | 3 | 11 | 6 | 20',
+    }
+    assert rank_slices([delta_table, main_table], '2004 Summer Games overall medal table Japan Spain silver bronze')[0]['slice_id'] == '2-m'
+
+    deriv_table = {
+        'slice_id': '3-f', 'kind': 'table', 'title': 'Fair Value of Derivative Instruments in the Consolidated Balance Sheets', 'tokens': 140,
+        'content': 'Fair Value of Derivative Instruments in the Consolidated Balance Sheets\nItem | 2022 | 2021\nHedging assets | 10 | 12\nTotal assets | 10 | 12',
+    }
+    balance_sheet = {
+        'slice_id': '4-b', 'kind': 'table', 'title': 'Consolidated Balance Sheets', 'tokens': 140,
+        'content': 'Consolidated Balance Sheets\nItem | 2022 | 2021\nTotal current assets | 500 | 450\nTotal assets | 1000 | 900',
+    }
+    assert rank_slices([deriv_table, balance_sheet], 'Acme 2022 10-K Consolidated Balance Sheets total current assets')[0]['slice_id'] == '4-b'
+
+    unsupported = {
+        'slice_id': '5-u', 'kind': 'table', 'title': 'Unsupported previous releases', 'tokens': 120,
+        'content': 'Unsupported previous releases\nSeries | Latest | End\n4.1 | 4.1.9 | December 3, 2025\n4.0 | 4.0.8 | April 2, 2025',
+    }
+    supported = {
+        'slice_id': '6-s', 'kind': 'table', 'title': 'Supported Versions', 'tokens': 100,
+        'content': 'Supported Versions\nSeries | Latest | End\n5.2 LTS | 5.2.9 | April 2028\n4.2 LTS | 4.2.27 | April 2026',
+    }
+    assert rank_slices([unsupported, supported], 'Widget previous to latest LTS series as of December 31, 2025')[0]['slice_id'] == '6-s'
+
+
+def test_deprecation_query_keeps_table_and_goodwill_subtable_demoted():
+    from rank import rank_slices
+    dep_table = {
+        'slice_id': '1-d', 'kind': 'table', 'title': 'Table 1: Proposed modules deprecations', 'tokens': 90,
+        'content': 'PEP 999 > Deprecated modules\nModule | Deprecated in | Removed in\nmod_a | 3.11 | 3.13\nmod_b | 3.11 | 3.13',
+    }
+    header = {
+        'slice_id': '2-h', 'kind': 'section', 'title': 'PEP 999', 'tokens': 160,
+        'content': 'PEP 999 Author: Jane Doe Discussions-To: forum',
+    }
+    assert rank_slices([header, dep_table], 'accepted Python standard library deprecation table mod_a mod_b')[0]['slice_id'] == '1-d'
+
+    gw = {
+        'slice_id': '3-g', 'kind': 'table', 'title': 'Goodwill and Acquired Intangible Assets', 'tokens': 160,
+        'content': 'Goodwill and Acquired Intangible Assets\nItem | 2023 | 2022\nBalance | 100 | 90',
+    }
+    bs = {
+        'slice_id': '4-b', 'kind': 'table', 'title': 'Consolidated Balance Sheets', 'tokens': 200,
+        'content': 'Consolidated Balance Sheets\nItem | 2023 | 2022\nTotal assets | 500 | 450',
+    }
+    assert rank_slices([gw, bs], 'Acme FY2023 Form 10-K Consolidated Balance Sheets total assets')[0]['slice_id'] == '4-b'
+    # When query explicitly asks for goodwill, do not penalize goodwill sub-table.
+    assert rank_slices([bs, gw], 'Acme FY2023 annual report goodwill intangible assets')[0]['slice_id'] == '3-g'
+
+
+def test_merge_neighbor_slice_joins_top_companion_when_non_adjacent():
+    from slice import merge_neighbor_slice
+    s1 = {'slice_id': '1-a', 'kind': 'section', 'title': 'Benchmark', 'tokens': 60, 'content': 'Benchmark\n19 October 2026 One 2-core server, 10,000 jobs.'}
+    s2 = {'slice_id': '2-b', 'kind': 'section', 'title': 'Benchmark', 'tokens': 120, 'content': 'Benchmark\nMiddle setup details and script references.'}
+    s3 = {'slice_id': '3-c', 'kind': 'section', 'title': 'Benchmark', 'tokens': 70, 'content': 'Benchmark\nAlpha used 75 MB and Beta used 510 MB.'}
+    s4 = {'slice_id': '4-d', 'kind': 'section', 'title': 'Benchmark', 'tokens': 90, 'content': 'Benchmark\nClosing notes and appendix links.'}
+    merged = merge_neighbor_slice(s3, [s1, s2, s3, s4], next_slice=s1)
+    assert merged['slice_id'] == '1-a.m3-c'
+    assert '19 October 2026' in merged['content'] and '75 MB' in merged['content']
+
+
+def test_inspect_trims_outline_when_top_slice_is_projected_table(monkeypatch):
+    from fastapi.testclient import TestClient
+    import server
+    server.cache.clear()
+    monkeypatch.setattr(server, 'FIXTURE_MODE', False)
+    rows = ''.join(f'<tr><td>{i}</td><td>Land{i}</td><td>{i}</td><td>{i+1}</td><td>{i+2}</td></tr>' for i in range(1, 10))
+    extra = ''.join(f'<h2>Background {i}</h2><p>'+('General history text. '*40)+'</p>' for i in range(8))
+    html = f'<main><h1>2002 Regional Games medal table</h1><table><tr><th>Rank</th><th>Country</th><th>Gold</th><th>Silver</th><th>Bronze</th></tr>{rows}</table>{extra}</main>'
+    async def fake_fetch(url, *args, **kwargs):
+        return {'status': 200, 'url': url, 'text': html, 'content': html.encode(), 'content_type': 'text/html', 'warnings': []}
+    monkeypatch.setattr(server, 'fetch', fake_fetch)
+    monkeypatch.setattr(server, 'rerank_slices', lambda q, items: items)
+    with TestClient(server.app) as client:
+        res = client.post('/inspect', json={'contract': 'agent-search/1', 'url': 'https://example.org/2002_Regional_Games_medal_table', 'query': '2002 Regional Games medal table Land4 bronze'})
+    assert res.status_code == 200
+    outline = res.json()['outline']
+    assert len(outline) == 1
+    assert '.r' in outline[0]['slice_id']
+    assert all(len(item['title']) <= 72 for item in outline)
+
+
+def test_merge_includes_between_table_and_cold_open_works(monkeypatch):
+    from slice import merge_neighbor_slice, parse_merged_slice_id, materialize_merged_slice
+    s1 = {'slice_id': '1-a', 'kind': 'section', 'title': 'Queue Test', 'tokens': 55, 'content': 'Queue Test\n19 October 2026 One server, 10,000 jobs.'}
+    s2 = {'slice_id': '2-b', 'kind': 'table', 'title': 'Queue Test · Millrace–Oxbow', 'tokens': 85, 'content': 'Queue Test\nQueue | Lost | Memory\nMillrace | 2 | 105 MB\nOxbow | 0 | 530 MB'}
+    s3 = {'slice_id': '3-c', 'kind': 'section', 'title': 'Queue Test', 'tokens': 65, 'content': 'Queue Test\nMillrace used 105 MB. I would pick Millrace.'}
+    s4 = {'slice_id': '4-d', 'kind': 'section', 'title': 'Related', 'tokens': 15, 'content': 'Related\n- Raw CSV'}
+    merged = merge_neighbor_slice(s3, [s1, s2, s3, s4], next_slice=s1)
+    assert merged['slice_id'] == '1-a.m2-b.m3-c'
+    assert '19 October 2026' in merged['content'] and 'Oxbow | 0 | 530 MB' in merged['content'] and 'I would pick Millrace' in merged['content']
+    ids = parse_merged_slice_id(merged['slice_id'])
+    assert ids == ('1-a', '2-b', '3-c')
+    assert materialize_merged_slice(s1, s2, s3)['slice_id'] == merged['slice_id']
+
+
+def test_footer_navigate_and_medal_infobox_demoted_behind_real_content():
+    from rank import rank_slices
+    sla = {'slice_id': '1-sla', 'kind': 'section', 'title': 'Pricing > Additional resources > SLA', 'tokens': 90, 'content': 'Pricing > Additional resources > SLA\nReview the SLA for pricing.'}
+    pricing = {'slice_id': '2-p', 'kind': 'table', 'title': 'Pricing > Consumption billing', 'tokens': 90, 'content': 'Pricing > Consumption billing\nItem | Cost\nMonthly executions | $0.20'}
+    assert rank_slices([sla, pricing], 'Widget pricing billing cost finance')[0]['slice_id'] == '2-p'
+
+    nav = {'slice_id': '3-n', 'kind': 'section', 'title': 'Facts', 'tokens': 200, 'content': 'Facts\nNavigate to: Summary-- Facts-- Lecture-- Bio-- Photo--'}
+    bio = {'slice_id': '4-b', 'kind': 'section', 'title': 'Life', 'tokens': 200, 'content': 'Life\nBorn on June 19, 1906 in Sample City.'}
+    assert rank_slices([nav, bio], 'scientist birth date biography')[0]['slice_id'] == '4-b'
+
+    infobox = {'slice_id': '5-i', 'kind': 'table', 'title': '2008 Summer Games medal table · Most gold medals–Medalling NOCs', 'tokens': 95, 'content': '2008 Summer Games medal table\nMost gold medals | Country\n8 | Northland'}
+    medals = {'slice_id': '6-m', 'kind': 'table', 'title': '2008 Summer Games medal table · 1–Totals', 'tokens': 150, 'content': '2008 Summer Games medal table\nRank | NOC | Gold | Silver | Bronze | Total\n5 | Valoria | 16 | 10 | 15 | 41'}
+    assert rank_slices([infobox, medals], '2008 Summer Games medal table Valoria')[0]['slice_id'] == '6-m'
+
+
+def test_attribute_aware_slices_operative_holding_and_txt_field_header(monkeypatch):
+    from rank import rank_slices
+
+    # Birth year + encyclopedia lead boost beats non-dated narrative later in article.
+    wiki_late = {
+        'slice_id': '12-a', 'kind': 'section', 'title': 'Legacy', 'tokens': 140,
+        'content': 'Legacy\nLater institutions adopted her naming conventions and preserved her correspondence.',
+    }
+    wiki_lead = {
+        'slice_id': '1-b', 'kind': 'section', 'title': 'Lead', 'tokens': 140,
+        'content': 'Ada Sample (1880-1950) was a pioneering physicist born in Northport.',
+    }
+    assert rank_slices(
+        [wiki_late, wiki_lead],
+        'birth year of physicist Ada Sample',
+        document_context='https://en.wikipedia.org/wiki/Ada_Sample',
+    )[0]['slice_id'] == '1-b'
+
+    # Event year prefers slice stating the opening/launch year.
+    event_bg = {
+        'slice_id': '2-a', 'kind': 'section', 'title': 'Design', 'tokens': 120,
+        'content': 'Design\nThe observatory used mirror glass fabricated across three workshops.',
+    }
+    event_yr = {
+        'slice_id': '5-b', 'kind': 'section', 'title': 'Mission', 'tokens': 120,
+        'content': 'Mission\nThe observatory was launched in 2003 from Cape Sample.',
+    }
+    assert rank_slices(
+        [event_bg, event_yr],
+        'launch year of the Sample observatory',
+        document_context='https://en.wikipedia.org/wiki/Sample_Observatory',
+    )[0]['slice_id'] == '5-b'
+
+    # Namesake prefers slice explaining what the entity is named after.
+    name_bg = {
+        'slice_id': '2-c', 'kind': 'section', 'title': 'Geography', 'tokens': 120,
+        'content': 'Geography\nThe river flows west through narrow valleys toward the coast.',
+    }
+    name_hit = {
+        'slice_id': '4-d', 'kind': 'section', 'title': 'Name', 'tokens': 120,
+        'content': 'Name\nThe river was named after explorer Simon Sample.',
+    }
+    assert rank_slices(
+        [name_bg, name_hit],
+        'namesake of the Sample River',
+        document_context='https://en.wikipedia.org/wiki/Sample_River',
+    )[0]['slice_id'] == '4-d'
+
+    # Operative Supreme Court holding beats background paragraph citing multiple prior cases.
+    prior_cases = {
+        'slice_id': '1-p', 'kind': 'section', 'title': 'Opinion', 'tokens': 160,
+        'content': 'Opinion\nIn earlier disputes we examined 310 U.S. 12 and 322 U.S. 45 regarding harbor fees.',
+    }
+    holding = {
+        'slice_id': '4-h', 'kind': 'section', 'title': 'Opinion', 'tokens': 160,
+        'content': 'Opinion\nWe hold that mandatory notice is essential to a fair trial and the judgment is reversed.',
+    }
+    assert rank_slices(
+        [prior_cases, holding],
+        'Alpha v. Harbor State 412 U.S. 123 holding',
+    )[0]['slice_id'] == '4-h'
+
+    # Plain-text registry file prepends missing camel/mixed-case field header verbatim in /inspect & /open.
+    server.cache.clear()
+    monkeypatch.setattr(server, 'FIXTURE_MODE', False)
+    txt = (
+        'Sample Registry\n'
+        'Name | CodeNum | Source\n'
+        + '\n'.join(f'entry-{i} | {100 + i} | RFC 1000' for i in range(1, 200))
+        + '\nTargetCodeBE | 1013 | RFC 9999\nTargetCodeLE | 1014 | RFC 9999\n'
+    )
+    async def fake_fetch(url, *args, **kwargs):
+        return {'status': 200, 'url': url, 'text': txt, 'content': txt.encode(), 'content_type': 'text/plain', 'warnings': []}
+    monkeypatch.setattr(server, 'fetch', fake_fetch)
+    monkeypatch.setattr(server, 'rerank_slices', lambda q, items: items)
+    url = 'https://registry.test/codes.txt'
+    with TestClient(server.app) as c:
+        insp = c.post('/inspect', json={'contract': 'agent-search/1', 'url': url, 'query': 'registry TargetCodeBE TargetCodeLE CodeNum'})
+        assert insp.status_code == 200
+        first = insp.json()['outline'][0]
+        opened = c.post('/open', json={'contract': 'agent-search/1', 'url': url, 'slice_id': first['slice_id']})
+    assert opened.status_code == 200
+    body = opened.json()['content']
+    assert 'Name | CodeNum | Source' in body and 'TargetCodeBE | 1013' in body
+
+
+def test_court_holding_respects_specific_claim_coverage_and_nav_arrows_demoted():
+    from rank import rank_slices
+
+    # Specific claim paragraph must beat generic "we hold" summary when query asks for specific terms.
+    generic_hold = {
+        'slice_id': '48-g', 'kind': 'section', 'title': 'Opinion', 'tokens': 200,
+        'content': 'To summarize, we hold that procedural safeguards must apply during questioning in custody.',
+    }
+    specific_claim = {
+        'slice_id': '37-s', 'kind': 'section', 'title': 'Opinion', 'tokens': 200,
+        'content': 'The warning of the right to remain silent must be accompanied by the explanation that anything said can be used in court.',
+    }
+    assert rank_slices(
+        [generic_hold, specific_claim],
+        'Sample v. State 300 U.S. 10 majority opinion warning of right to remain silent explanation of use in court',
+    )[0]['slice_id'] == '37-s'
+
+    # Prev/next navigation box with ← ... → arrows must lose to article lead prose.
+    nav_box = {
+        'slice_id': '4-n', 'kind': 'section', 'title': 'Sample Observatory', 'tokens': 180,
+        'content': 'Sample Observatory mission logo\n← Earlier Telescope Later Telescope →\nSeries index',
+    }
+    lead = {
+        'slice_id': '5-l', 'kind': 'section', 'title': 'Sample Observatory', 'tokens': 180,
+        'content': 'Sample Observatory is a space telescope named after astrophysicist Ada Sample.',
+    }
+    assert rank_slices(
+        [nav_box, lead],
+        'Sample Observatory namesake origin of name',
+        document_context='https://en.wikipedia.org/wiki/Sample_Observatory',
+    )[0]['slice_id'] == '5-l'

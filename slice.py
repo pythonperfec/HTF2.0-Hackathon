@@ -411,6 +411,9 @@ def is_financial_statement(item):
     return bool(FINANCIAL_STATEMENT.search(sample))
 
 
+DATA_MEASURE = re.compile(r'\d+\s*(?:bytes?|bits?|kb|mb|gb|tb|ms|sec|min|hr|%|kg|lb|mi|km|cm|mm)\b|\d+\s+to\s+[+\-−]?\d', re.I)
+
+
 def split_table_content(content):
     """Split verbatim table slice content into (prefix_lines, header_lines, data_rows)."""
     lines = [line for line in (content or '').splitlines() if line.strip()]
@@ -422,7 +425,7 @@ def split_table_content(content):
     header_count = 0
     for line in table_lines[:4]:
         cells = [c.strip() for c in line.split(' | ')]
-        if any(DATA_CELL.fullmatch(c) or (VALUE.fullmatch(c) and not YEAR.fullmatch(c)) for c in cells if c):
+        if any(DATA_CELL.fullmatch(c) or (VALUE.fullmatch(c) and not YEAR.fullmatch(c)) or DATA_MEASURE.search(c) for c in cells if c):
             break
         header_count += 1
     header_count = min(max(1, header_count), max(1, len(table_lines) - 1))
@@ -485,50 +488,76 @@ def project_table_slice(item, query, document_context=''):
     prefix, header, data_rows = split_table_content(item.get('content', ''))
     if len(data_rows) < 4 or not header:
         return item
-    from rank import terms
+    from rank import slice_document_terms, terms
     header_terms = set(terms(' '.join(header)))
     generic = {'table', 'value', 'total', 'count', 'number', 'score', 'rate', 'rank', 'list',
                'per', 'by', 'each', 'all', 'many', 'much', 'what', 'how', 'show', 'give', 'find',
                'compare', 'versus', 'between', 'row', 'rows', 'column', 'columns', 'country',
-               'countries', 'team', 'teams', 'year', 'years', 'medal', 'medals', 'gold', 'silver', 'bronze'}
-    wanted = set(terms(query))
+               'countries', 'team', 'teams', 'year', 'years', 'medal', 'medals', 'gold', 'silver', 'bronze',
+               'official', 'release', 'releases', 'released', 'date', 'dates', 'series', 'latest',
+               'newest', 'oldest', 'previous', 'current', 'overall', 'absolute', 'change', 'changes',
+               'type', 'types', 'census', 'summer', 'winter', 'olympic', 'olympics', 'edition',
+               'version', 'versions', 'note', 'notes', 'announcement', 'announced', 'supported',
+               'unsupported', 'storage', 'size', 'range', 'byte', 'bytes'}
+    cleaned_query = re.sub(r'\bas of [A-Za-z]+\s+\d{1,2},?\s+\d{4}\b', ' ', query or '', flags=re.I)
+    wanted = set(terms(cleaned_query))
+    doc_terms = slice_document_terms(cleaned_query, document_context)
     candidates = wanted - header_terms - generic
+    if doc_terms and (candidates - doc_terms):
+        candidates = candidates - doc_terms
     if not candidates:
         return item
     row_term_sets = [set(terms(row)) for row in data_rows]
+    label_term_sets = [set(terms(' '.join(row.split(' | ')[:2]))) for row in data_rows]
     # Ignore terms that appear in most rows (e.g. a shared page label/currency/year).
     selective = {t for t in candidates if 0 < sum(t in row_terms for row_terms in row_term_sets) / len(data_rows) <= 0.6}
     if not selective:
         return item
-    # Keep all rows matching any selective row term (supports multiple names or years).
-    matching = [i for i, row_terms in enumerate(row_term_sets) if row_terms & selective]
+    # Prefer primary label-column matches when any selective term hits the first 2 cells.
+    primary_matched = {
+        i for term in selective
+        for i, label_terms in enumerate(label_term_sets)
+        if term in label_terms
+    }
+    if primary_matched:
+        matching = sorted(primary_matched)
+    else:
+        matching = [i for i, row_terms in enumerate(row_term_sets) if row_terms & selective]
     if not matching or len(matching) >= len(data_rows):
         return item
     return materialize_table_rows(item, matching)
 
 
 def parse_merged_slice_id(slice_id):
-    match = re.fullmatch(r'([^.]+)\.m([^.]+)', slice_id or '')
-    if not match:
+    if not slice_id or '.m' not in slice_id:
         return None
-    return match.group(1), match.group(2)
+    parts = slice_id.split('.m')
+    if len(parts) < 2 or any(not p or '.' in p for p in parts):
+        return None
+    return tuple(parts)
 
 
-def materialize_merged_slice(first, second):
-    merged_id = f"{first['slice_id']}.m{second['slice_id']}"
+def materialize_merged_slice(*items):
+    ordered_items = [item for item in items if item]
+    if len(ordered_items) < 2:
+        return ordered_items[0] if ordered_items else None
+    merged_id = '.m'.join(item['slice_id'] for item in ordered_items)
     if len(merged_id) > 190:
-        return first
-    content = first['content'].rstrip() + '\n' + second['content'].lstrip()
+        return ordered_items[0]
+    content = '\n'.join(
+        ordered_items[0]['content'].rstrip() if i == 0 else item['content'].strip()
+        for i, item in enumerate(ordered_items)
+    )
     return {
-        **first,
+        **ordered_items[0],
         'slice_id': merged_id,
         'tokens': max(1, len(content) // 4),
         'content': content,
     }
 
 
-def merge_neighbor_slice(top_slice, all_slices, max_tokens=520):
-    """Merge a short section slice with its immediate eligible neighbor so slice 0 is complete."""
+def merge_neighbor_slice(top_slice, all_slices, max_tokens=520, next_slice=None):
+    """Merge a short section slice with its top eligible companion (and any small in-between table) so slice 0 is complete."""
     if not top_slice or top_slice.get('kind') != 'section' or top_slice.get('tokens', 0) >= 160:
         return top_slice
     if '.r' in top_slice.get('slice_id', '') or '.m' in top_slice.get('slice_id', ''):
@@ -542,7 +571,15 @@ def merge_neighbor_slice(top_slice, all_slices, max_tokens=520):
     if pos is None:
         return top_slice
     top_head = (top_slice.get('content') or '').splitlines()[0].split(' > ', 1)[0].strip().lower()
-    for neighbor_idx in (pos + 1, pos - 1):
+    candidates = []
+    if next_slice and next_slice.get('slice_id') != top_slice['slice_id']:
+        n_pos = next((i for i, s in enumerate(ordered) if s['slice_id'] == next_slice['slice_id']), None)
+        if n_pos is not None:
+            candidates.append(n_pos)
+    for adj in (pos + 1, pos - 1):
+        if adj not in candidates:
+            candidates.append(adj)
+    for neighbor_idx in candidates:
         if not (0 <= neighbor_idx < len(ordered)):
             continue
         neighbor = ordered[neighbor_idx]
@@ -555,10 +592,21 @@ def merge_neighbor_slice(top_slice, all_slices, max_tokens=520):
         n_head = (neighbor.get('content') or '').splitlines()[0].split(' > ', 1)[0].strip().lower()
         if top_head and n_head and top_head != n_head:
             continue
-        combined = top_slice.get('tokens', 0) + neighbor.get('tokens', 0)
-        if combined <= max_tokens and combined / total_tokens <= 0.6:
-            first, second = (top_slice, neighbor) if pos < neighbor_idx else (neighbor, top_slice)
-            return materialize_merged_slice(first, second)
+        lo, hi = (pos, neighbor_idx) if pos < neighbor_idx else (neighbor_idx, pos)
+        bundle = [ordered[lo]]
+        # Include a compact same-heading table sitting directly between two short merged sections.
+        for mid_idx in range(lo + 1, hi):
+            mid = ordered[mid_idx]
+            mid_head = (mid.get('content') or '').splitlines()[0].split(' > ', 1)[0].strip().lower()
+            if (mid.get('kind') == 'table' and mid.get('tokens', 0) < 200
+                    and not is_low_value_slice(mid)
+                    and (not top_head or not mid_head or mid_head == top_head)):
+                bundle.append(mid)
+        bundle.append(ordered[hi])
+        combined = sum(s.get('tokens', 0) for s in bundle)
+        ratio_cap = 0.96 if (len(bundle) > 2 and total_tokens <= 300) else 0.6
+        if combined <= max_tokens and combined / total_tokens <= ratio_cap:
+            return materialize_merged_slice(*bundle)
     return top_slice
 
 
